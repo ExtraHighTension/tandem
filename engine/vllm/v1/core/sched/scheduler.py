@@ -580,6 +580,12 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        # moe_w2 prefill VRAM lending: big chunks only while nothing decodes
+        from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+        if moe_w2_lend.enabled():
+            token_budget = moe_w2_lend.cap_tokens(token_budget, any(
+                r.num_computed_tokens >= r.num_prompt_tokens
+                for r in self.running))
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens

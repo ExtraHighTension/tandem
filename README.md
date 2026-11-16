@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.2.1
+# Tandem-vLLM 0.2.2
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -43,8 +43,10 @@ Supported GPUs:
 
 Every portable kernel is checked against a reference at boot. The KV cache is fp8 on every GPU. One 16 GB card does not fit: the non-expert weights
 plus one double-buffered prefill layer need about 19–20 GiB. Two 16 GB cards fit in tensor parallel, where each GPU holds
-half of both (`GPU=0,1 BASE_GB=3.5 KV_GB=1 CHUNK=1024`). A 24 GB card fits with `BASE_GB=7` (about 450 MiB to
-spare) and runs best with a second card as a helper GPU (see [Two GPUs](#two-gpus)).
+half of both (`GPU=0,1 BASE_GB=3.5 KV_GB=1`). A 24 GB card fits with `BASE_GB=7` and runs best with a second card
+as a helper GPU (see [Two GPUs](#two-gpus)). On cards under 48 GB a long prompt borrows part of the expert cache's
+VRAM while it prefills and gives it back for decode (`LEND`, on by default there); without it a 24 GB card runs out
+of memory on prompts of about 16k tokens.
 On a desktop CPU (two memory channels, fewer cores) the CPU's work on the missed experts sets the decode speed.
 
 For one user on a 16–32 GB card with 64–128 GB of RAM, use the sister project
@@ -108,10 +110,10 @@ tandem-serve MODEL=~/models/v41-tandem BASE_GB=12 KV_GB=1 STEP_T=2 RAM_GB=90 ENG
 tandem-serve MODEL=~/models/v41-tandem BASE_GB=11 KV_GB=1 STEP_T=2 RAM_GB=90 ENGRAM=files IMAGES=1
 
 # two 24 GB cards (RTX 3090 / 4090) + 128 GB RAM: main GPU 0, helper GPU 1
-tandem-serve MODEL=~/models/v41-tandem BASE_GB=7 KV_GB=2 STEP_T=8 CHUNK=2048 RAM_GB=90 ENGRAM=files HELPER_GPU=1 HELPER_GB=20
+tandem-serve MODEL=~/models/v41-tandem BASE_GB=7 KV_GB=2 STEP_T=8 RAM_GB=90 ENGRAM=files HELPER_GPU=1 HELPER_GB=20
 
 # two 16 GB cards (RTX 5080 / 5070 Ti) + 256 GB RAM: tensor parallel
-tandem-serve MODEL=~/models/v41-tandem GPU=0,1 BASE_GB=3.5 KV_GB=1 STEP_T=8 CHUNK=1024
+tandem-serve MODEL=~/models/v41-tandem GPU=0,1 BASE_GB=3.5 KV_GB=1 STEP_T=8
 
 # 48 GB card (RTX A6000 / 6000 Ada)
 tandem-serve MODEL=~/models/v41-tandem BASE_GB=24 KV_GB=2 STEP_T=8
@@ -135,7 +137,8 @@ that is pinning the experts in RAM.
 | `SPEC_N=k` | DSpark speculative decoding with the package's drafter, k draft tokens. Pays off at 1–2 streams. |
 | `STEP_T=` | largest decode step in tokens (streams × (1+k)). Default 32 without a drafter, 8 with one. |
 | `NUM_SEQS=` | concurrent streams; default `STEP_T/(1+k)` |
-| `CHUNK=` | prefill chunk in tokens (default 4096). 8192 prefills a 94k prompt in 46 s instead of 70 s but needs `BASE_GB` ≤ 60 on a 96 GB card. A too-large CHUNK + BASE pair boots, then runs out of memory on the first long prompt: lower `BASE_GB` by 5. |
+| `CHUNK=` | prefill chunk in tokens: 16384 on 96 GB cards, 4096 on 48 GB cards, 8192 on 20–32 GB cards and 4096 on 16 GB cards (with `LEND`). A too-large CHUNK + BASE pair boots, then runs out of memory on the first long prompt: lower `BASE_GB` by 5. |
+| `LEND=idle\|off` | prefill VRAM lending, default `idle` on cards under 48 GB: a prefill chunk above 2048 tokens borrows the expert cache's VRAM beyond one layer while no other request is decoding, and returns it before decode (refills from RAM). Decode speed is unchanged. |
 | `KV_GB=`, `MAX_LEN=` | KV cache in GiB (default 4, about 140k tokens shared by all streams) and the per-request context length (default 32768; tested to 131072 with KV_GB=8). A longer `MAX_LEN` costs no VRAM. |
 | `RAM_GB=N` | pin only the N GiB of most-routed experts; read the rest from the package files |
 | `ENGRAM=files` | read Engram rows from the files instead of pinning 97 GiB of tables |
@@ -185,8 +188,9 @@ The 2-bit experts cost GPQA accuracy (−8 points VQ only, −4.5 with the FP4 h
 reference); easier tasks and long-context retrieval do not show it. Pick `FP4_TOP=52` when quality matters more than
 many-stream speed.
 
-Long prompts prefill at about 1350 tok/s (CHUNK 4096): a 94k-token prompt waits about 70 s for its first token
-(46 s with CHUNK=8192 BASE_GB=60).
+Long prompts on a 96 GB card prefill at about 5,600 tok/s: a 94k-token prompt waits 16.8 s for its first token
+(0.2.1: 70 s). On one 24 GB card (RTX 4090, `BASE_GB=7`) a 16k prompt takes about 60 s and a 31k prompt 66–86 s; two
+16 GB cards in tensor parallel take 37 s for 31k.
 
 ## Package format
 
@@ -195,7 +199,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.2.1 |
+| model | status in 0.2.2 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4-Flash | runs on the engine with plain 2-bit experts; not packaged or validated |
@@ -217,6 +221,17 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
   experts, DSpark drafter support with offloaded experts, the lite package format and its loader, huge-page pinned
   stores, the helper GPU, portable expert kernels for SM90/SM89/SM86, and the port to vLLM 0.31 / DeepSeek-V4.1
   (SM120 attention fixes; split-KV sparse-MLA below SM90).
+
+## Changes in 0.2.2
+
+- Prefill about 4× faster on a 96 GB card (94k prompt: 70 s → 16.8 s): 16k-token chunks with the MoE in 8k slices
+  and the next layer's experts prefetched, a shared-memory expert kernel on SM89/SM120 (each weight tile decoded once
+  for up to 128 tokens), and a fused, deterministic merge of the expert outputs.
+- Prefill VRAM lending (`LEND`, default on cards under 48 GB): fixes out-of-memory on prompts of about 16k tokens on
+  24 GB cards, and 31k prompts on two 16 GB cards in tensor parallel are 23% faster. Decode is unchanged.
+- Ada and Ampere: the sparse-attention indexer's fallback needs much less memory on long prompts (same results).
+- Tensor parallel with CPU pinning gives each GPU's CPU engine its own cores.
+- Installer: checks that Python 3.12 can really create a venv before using it (else falls back to uv).
 
 ## Changes in 0.2.1
 
@@ -242,7 +257,7 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.2.1
+## Not in 0.2.2
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Original-precision experts on the CPU (see [Models](#models)).

@@ -45,10 +45,16 @@
 #   STEP_T=N              largest decode step in tokens (seqs x (1+k)) the CUDA graphs cover; default 32 (up to 32
 #                         streams) without a drafter on cards with 48 GB or more, else 8 (smaller cards, or SPEC_N:
 #                         a larger step takes GPU memory from the expert cache)
-#   CHUNK=N               tokens per scheduler step (prefill chunk; --max-num-batched-tokens), default 4096
-#                         (PF1/PF2: 1.6x prefill vs 2048, survives 94k prompts at BASE 65.5 on 96 GB; 8192 needs
-#                         BASE <= 60, 16384 BASE <= 54. KV is fixed, so vLLM does not profile the prefill peak: a
-#                         too-large CHUNK + BASE pair boots, then OOMs on the first long prompt)
+#   CHUNK=N               tokens per scheduler step (prefill chunk; --max-num-batched-tokens), default 16384 on
+#                         96 GB+ cards (MoE in 8k slices + next-layer prefetch, PFS5), else 4096
+#                         (16384 survives 94k prompts at BASE 65.5 on 96 GB; 32768 needs BASE <= 48 for attention and
+#                         is no faster. KV is fixed, so vLLM does not profile the prefill peak: a too-large
+#                         CHUNK + BASE pair boots, then OOMs on the first long prompt)
+#   LEND=idle|off         prefill VRAM lending, default idle on cards under 48 GB (LND1-7): chunks above LEND_T
+#                         (default 2048) borrow the expert cache's tail (keeps one layer) while nothing decodes,
+#                         returned for decode; CHUNK then defaults to 8192 (4096 on 16 GB cards), MoE in LEND_T
+#                         slices. 4090 BASE 7: 16k/31k prompts that OOM at CHUNK 2048 run; 2x16 GB TP2: 31k prompt
+#                         48.8 -> 37.4 s; decode unchanged. LEND_GB caps the lent amount (default: all but one layer)
 #   VENV=<venv>           python env with the Tandem vLLM build
 #   HOST=<addr>           bind address (default: all interfaces; 127.0.0.1 = this machine only)
 #   ALLOW=<cidr,...>      serve only these clients, e.g. ALLOW=10.0.0.0/24,192.168.1.7 (loopback always
@@ -99,6 +105,15 @@ export VLLM_MOE_W2_REPLAY_MODE=strict VLLM_MOE_W2_BASE_MISS_TOL=0
 # the expert cache (pcbox1 5090: warm-up OOM at BASE 10), so cards under 48 GB default to 8 (up to 8 streams)
 GPU_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU:-0}" 2>/dev/null | head -1 || true)
 STEP_T=${STEP_T:-$([ -n "${SPEC_N:-}" ] || [ "${GPU_MIB:-99999}" -lt 49152 ] && echo 8 || echo 32)}
+# prefill chunk: 16384 on 96 GB+ cards (PFS5: the MoE runs in 8k slices, next-layer experts prefetched; 94k prompt
+# 69.6 -> 24.1 s at BASE 65.5, decode unchanged); 4096 on smaller cards (not yet checked above that)
+# prefill VRAM lending: default on cards under 48 GB (LND1-7); chunk 8192 on 20 GB+ cards, 4096 on 16 GB
+LEND=${LEND:-$([ "${GPU_MIB:-99999}" -lt 49152 ] && echo idle || echo off)}
+if [ "$LEND" != off ]; then
+  export VLLM_MOE_W2_PREFILL_LEND=$LEND VLLM_MOE_W2_LEND_GB=${LEND_GB:-99} VLLM_MOE_W2_LEND_T=${LEND_T:-2048}
+  CHUNK=${CHUNK:-$([ "${GPU_MIB:-0}" -ge 20000 ] && echo 8192 || echo 4096)}
+fi
+CHUNK=${CHUNK:-$([ "${GPU_MIB:-0}" -ge 90000 ] && echo 16384 || echo 4096)}
 # SM89 (Ada): vLLM ranks Marlin weight-only FP8 first there; it repacks wo_a and breaks the o_proj bmm (RB2)
 GPU_CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader -i "${GPU:-0}" 2>/dev/null | head -1 || true)
 [ "$GPU_CC" = 8.9 ] && export VLLM_DISABLED_KERNELS=${VLLM_DISABLED_KERNELS:-MarlinFP8ScaledMMLinearKernel,HummingFP8ScaledMMLinearKernel}
@@ -139,7 +154,7 @@ exec vllm serve "$MODEL" --served-model-name "${SERVED_NAME:-deepseek-v4-flash}"
   --tokenizer-mode deepseek_v41 --limit-mm-per-prompt "{\"image\":${IMAGES:-0}}" --engram-config "$EG" \
   --kv-cache-dtype fp8 --max-model-len "${MAX_LEN:-32768}" \
   --kv-cache-memory-bytes $(( ${KV_GB:-4} * 1073741824 )) --gpu-memory-utilization "${GPU_UTIL:-0.97}" \
-  --max-num-batched-tokens "${CHUNK:-4096}" --max-num-seqs "$NUM_SEQS" --no-scheduler-reserve-full-isl \
+  --max-num-batched-tokens "$CHUNK" --max-num-seqs "$NUM_SEQS" --no-scheduler-reserve-full-isl \
   --default-chat-template-kwargs "$CT" "${TOOL_ARGS[@]}" "${PAR[@]}" \
   --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":["all"],"cudagraph_capture_sizes":'"$CAP"'}' \
   ${SPEC_N:+--speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":${SPEC_N}}"} \

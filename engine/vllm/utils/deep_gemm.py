@@ -683,12 +683,19 @@ def _torch_fp8_mqa_logits(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke,
     n = kf.shape[0]
     logits = torch.zeros(M, n, dtype=torch.float32, device=kf.device)
     wf = weights.float()
-    for h in range(H):                       # bounds the [M, N] temporaries
-        logits += torch.relu(qf[:, h, :] @ kf.T) * wf[:, h:h + 1]
+    kt = kf.T
     pos = torch.arange(n, device=kf.device)
-    mask = ((pos[None, :] >= cu_seqlen_ks[:, None])
-            & (pos[None, :] < cu_seqlen_ke[:, None]))
-    return logits.masked_fill(~mask, float("-inf"))
+    # row blocks bound the [rows, N] temporaries (long contexts x big prefill
+    # chunks: the full-size temporaries were 2-3x the output); same math
+    rb = max(1, min(M, (64 << 20) // max(1, 4 * n)))
+    for r0 in range(0, M, rb):
+        out = logits[r0:r0 + rb]
+        for h in range(H):
+            out.add_(torch.relu(qf[r0:r0 + rb, h, :] @ kt) * wf[r0:r0 + rb, h:h + 1])
+        bad = ((pos[None, :] < cu_seqlen_ks[r0:r0 + rb, None])
+               | (pos[None, :] >= cu_seqlen_ke[r0:r0 + rb, None]))
+        out.masked_fill_(bad, float("-inf"))
+    return logits
 
 
 def _torch_fp8_paged_mqa_logits(q, kv_cache, weights, context_lens,

@@ -108,6 +108,9 @@ def pre_forward(runner, scheduler_output, input_ids, num_scheduled_tokens,
         else:
             _w2_tier.wait_manager_idle()
     _w2m.mark("mgr_wait")
+    from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+    if moe_w2_lend.enabled():
+        moe_w2_lend.step(int(scheduler_output.total_num_scheduled_tokens))
     _zero_null_blocks(runner)
     from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
     if moe_w2_cubit._ROUTE_TRACE:
@@ -1591,6 +1594,9 @@ def v2_pre_forward(runner, input_batch) -> None:
             tier.wait_manager_idle()
     if _GPROF:
         _gprof_add("mgr", time.perf_counter() - t0)
+    from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+    if moe_w2_lend.enabled():
+        moe_w2_lend.step(int(num_tokens))
     _zero_null_blocks(runner)
     from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
     if moe_w2_cubit._ROUTE_TRACE:

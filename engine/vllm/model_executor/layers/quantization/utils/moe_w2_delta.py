@@ -53,6 +53,9 @@ _GB = 0.0 if _AUTO else float(_GB_RAW)
 _RESERVE_GB = float(os.getenv("VLLM_MOE_W2_DELTA_RESERVE_GB", "3.0"))
 _MAX_GB = float(os.getenv("VLLM_MOE_W2_DELTA_MAX_GB", "0"))
 _PROMOTE_PER_TICK = int(os.getenv("VLLM_MOE_W2_DELTA_PROMOTE", "8"))
+# Prefill: while layer L computes, copy layer L+1's experts (base tier, chunks
+# with at least PF_ROUTES routes, where nearly every expert is routed). 0 = off.
+_PF_ROUTES = int(os.getenv("VLLM_MOE_W2_PREFILL_PREFETCH_ROUTES", "8192"))
 # Hotness/need decay and heat-dump cadences are WALL-CLOCK based: passes are
 # step-driven now, so tick-count periods would stretch with slow traffic
 # (1000 ticks meant 5 s at the old 5 ms poll but a minute at 18 steps/s).
@@ -295,8 +298,17 @@ class DeltaTier:
         # on the bytes being FINITE (the contribution is then zeroed by a
         # weight-side 0*x — 0*NaN = NaN). Fresh VRAM is not finite in
         # general; zero trellis/suh/svh bytes decode to exact zeros.
-        self.pool = torch.zeros(self.n_slots, self.slot_bytes, dtype=torch.uint8,
-                                device=dev)
+        self._vmm = None
+        self._lent = None           # slots lent to prefill (moe_w2_lend)
+        from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+        if tag == "base" and moe_w2_lend.enabled() and self.n_slots > 0:
+            # VMM-backed: the pool tail can lend its physical memory to big
+            # prefill chunks at fixed addresses (see moe_w2_lend)
+            self.pool, self._vmm = moe_w2_lend.alloc_pool(
+                self.n_slots, self.slot_bytes, dev)
+        else:
+            self.pool = torch.zeros(self.n_slots, self.slot_bytes,
+                                    dtype=torch.uint8, device=dev)
         # device table read by the desc kernel; host mirror for the manager
         self.slot_table = torch.full((n_layers, n_experts), -1,
                                      dtype=torch.int32, device=dev)
@@ -523,6 +535,8 @@ class DeltaTier:
         self._owner_tick = torch.zeros(n, dtype=torch.long)
         self._step_pin_mask = torch.zeros(n, dtype=torch.bool)
         self._layer_pin_mask = torch.zeros(n, dtype=torch.bool)
+        self._pf = None     # prefill next-layer prefetch: (layer, event, plan)
+        self._n_pf = 0
 
     def _write_slot(self, slot: int, row: torch.Tensor) -> None:
         """Host row -> pool slot on the current stream (caller's H2D
@@ -533,6 +547,64 @@ class DeltaTier:
             from vllm.model_executor.layers.quantization.utils import (
                 moe_w2_vprefetch)
             moe_w2_vprefetch.write_slot_cvt(self.pool, slot, row, self._cvt)
+
+    def lend(self, nbytes: int) -> int:  # noqa: C901
+        """moe_w2_lend: evict the pool tail covering >= nbytes (whole VMM
+        chunks, never slot 0), unmap and release its memory. Returns the
+        number of slots lent. Eager, between steps (manager drained)."""
+        vp = self._vmm
+        if vp is None or self._lent is not None or nbytes <= 0:
+            return 0
+        nch = min(vp.n - 1, (nbytes + vp.chunk - 1) // vp.chunk)
+        # keep one prefill layer (+ margin) resident: the ensure needs it
+        from vllm.model_executor.layers.quantization.utils import moe_w2_ep
+        keep = -(-self.E // moe_w2_ep.ids()[0]) + 16
+        nch = min(nch, max(0, (vp.size - (keep + 1) * self.slot_bytes)
+                           // vp.chunk))
+        c0 = vp.n - nch
+        # slots intersecting chunks [c0, n): slot s with (s+1)*sb > c0*chunk
+        s0 = max(1, (c0 * vp.chunk) // self.slot_bytes)
+        if nch <= 0 or s0 >= self.n_slots:
+            return 0
+        with self._lock:
+            torch.cuda.synchronize()
+            lent = list(range(s0, self.n_slots))
+            li = self._owner_li[s0:].clone()
+            ei = self._owner_ei[s0:].clone()
+            own = li >= 0
+            if bool(own.any()):
+                lio, eio = li[own], ei[own]
+                self._mirror[lio, eio] = -1
+                self.slot_table[lio.to(self.slot_table.device),
+                                eio.to(self.slot_table.device)] = -1
+            self._owner_li[s0:] = -1
+            self._owner_ei[s0:] = -1
+            self._owner_tick[s0:] = 0
+            lset = set(lent)
+            self._free = [x for x in self._free if x not in lset]
+            torch.cuda.synchronize()
+            for i in range(c0, vp.n):
+                vp.unmap(i)
+            self._lent = (c0, lent)
+            self._fire_mutate_hooks()
+        return len(lent)
+
+    def unlend(self) -> int:
+        """Map fresh memory back at the lent chunks' addresses (zeroed) and
+        return the slots to the free list; they refill on demand."""
+        vp = self._vmm
+        if vp is None or self._lent is None:
+            return 0
+        c0, lent = self._lent
+        with self._lock:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            for i in range(c0, vp.n):
+                vp.map(i)
+            self.pool.view(-1)[c0 * vp.chunk:].zero_()
+            self._free.extend(lent)
+            self._lent = None
+        return len(lent)
 
     def _own(self, slot: int, li: int, ei: int) -> None:
         """Reserve a slot for (li, ei) at the current tick (lock held)."""
@@ -2029,6 +2101,82 @@ class DeltaTier:
         return len(plan)
 
     def ensure_resident(self, layer_key: int, ids: torch.Tensor) -> int:
+        """Prefill: publish the previous layer's prefetch of this layer, make
+        the chunk's experts resident (_ensure_now), then start copying the
+        next layer's experts so the copies overlap this layer's compute."""
+        # a pending prefetch is published when its layer comes up (a sliced
+        # prefill calls the same layer again first: keep it in flight)
+        if self._pf is not None and self._pf[0] <= layer_key:
+            self._pf_publish()
+        n = self._ensure_now(layer_key, ids)
+        if (_PF_ROUTES > 0 and self._tag == "base" and not self._frozen
+                and self._pf is None and ids.numel() >= _PF_ROUTES
+                and self._lent is None):   # lent pool: one layer only
+            self._pf_issue(layer_key)
+        return n
+
+    def _next_layer(self, layer_key: int):
+        m = self._store_mask()
+        for li in range(layer_key + 1, self.n_layers):
+            if bool(m[li]):
+                return li
+        return None
+
+    def _pf_issue(self, layer_key: int) -> None:
+        """Copy every not-resident expert of the next layer that the host
+        store holds pinned (own experts under EP; hot rows of a planes-file
+        store) on the H2D stream, without waiting. The slots are owned and
+        layer-pinned now, mapped by _pf_publish at the next layer's ensure."""
+        li = self._next_layer(layer_key)
+        if li is None:
+            return
+        rm = getattr(self._store, "_rowmaps", None)
+        rm = rm.get(li) if rm else None
+        main = torch.cuda.current_stream(self.dev)
+        with self._lock:
+            miss = (self._mirror[li] < 0).nonzero().flatten().tolist()
+            cand = [(li, e) for e in miss if rm is None or rm[e] >= 0]
+            if not cand:
+                return
+            slots = self._take_slots_batch(len(cand), emergency=True,
+                                           protect_hot=False)
+            plan = list(zip(cand[:len(slots)], slots))
+            if not plan:
+                return
+            rows = self._store.rows_for([p for p, _ in plan], scan=True)
+            pslot = torch.tensor([sl for _p, sl in plan], dtype=torch.long)
+            self._owner_li[pslot] = li
+            self._owner_ei[pslot] = torch.tensor([e for (_l, e), _s in plan],
+                                                 dtype=torch.long)
+            self._owner_tick[pslot] = self._tick
+            self._layer_pin_mask[pslot] = True
+            self._pf_slots = pslot
+            with torch.cuda.stream(self._stream):
+                # victims may be read by work queued before this call
+                self._stream.wait_stream(main)
+                for (_p, sl), row in zip(plan, rows):
+                    self._write_slot(sl, row)
+                ev = torch.cuda.Event()
+                ev.record(self._stream)
+            self._pf = (li, ev, plan)
+
+    def _pf_publish(self) -> None:
+        li, ev, plan = self._pf
+        self._pf = None
+        ev.synchronize()
+        with self._lock:
+            pei = torch.tensor([e for (_l, e), _s in plan], dtype=torch.long)
+            pslot = torch.tensor([sl for _p, sl in plan], dtype=torch.long)
+            ps32 = pslot.to(torch.int32)
+            self.slot_table[li, pei.to(self.dev)] = ps32.to(self.dev)
+            self._mirror[li, pei] = ps32
+            self._freq[li, pei] += 1.0
+            self._n_promoted += len(plan)
+            self._win_promoted += len(plan)
+            self._n_pf += len(plan)
+        self._fire_mutate_hooks()
+
+    def _ensure_now(self, layer_key: int, ids: torch.Tensor) -> int:
         """Synchronously make the given experts of ONE layer resident (base
         cache, prefill path): fetch every (layer_key, e) not in the pool,
         blocking until the bytes are on GPU. Runs on the forward thread OUTSIDE
@@ -2049,6 +2197,9 @@ class DeltaTier:
             # open THIS layer's pin scope (releases the previous layer's —
             # its GEMMs are done; see _layer_pin_mask in __init__)
             self._layer_pin_mask.zero_()
+            if self._pf is not None:
+                # copies still in flight into these slots
+                self._layer_pin_mask[self._pf_slots] = True
             slots = self._mirror[layer_key].long()[ids_cpu]
             hit = slots >= 0
             if bool(hit.any()):

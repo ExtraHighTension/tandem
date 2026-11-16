@@ -52,6 +52,18 @@ logger = init_logger(__name__)
 _KERN = b"moe_w2_mm"
 _DIR = os.getenv("VLLM_MOE_W2_CUBIT_DIR", "/cubit-share")
 _BLOCK = 4                      # tokens per pair == kernel M limit
+# VQ prefill token tile: 32 tokens per weight tile (moe_w2_vq NT=4, cfg
+# VLLM_MOE_W2_VQ_PREFILL_CFG) decodes each weight half as often as 16; PFP5
+# microbench +30% (205 -> 266 TFLOPS w13), bit-identical. 16 = old tile.
+_VQ_PREFILL_MB = int(os.getenv("VLLM_MOE_W2_VQ_PREFILL_MB", "32"))
+assert _VQ_PREFILL_MB in (16, 32), "VLLM_MOE_W2_VQ_PREFILL_MB: 16 or 32"
+# VLLM_MOE_W2_VQ_SMEM=1 (default): VQ prefill GEMMs run the shared-memory
+# decode-once kernel (moe_w2_vq tier "vqs", e4m3 mma: SM89/SM120). The 32-row
+# pairs keep their alignment and workspaces; _vqs_merge folds up to MT/32
+# consecutive pairs of one expert into one descriptor with the true row
+# count (the folded pairs get m=0). Off, or f16-dot GPUs: vqmc8.
+_VQ_SMEM = os.getenv("VLLM_MOE_W2_VQ_SMEM", "1") == "1"
+_vqs_meta = {}           # {"rows": n_rows multiple, "mt": tokens per CTA}
 _NTHR = 256                     # NWARP=8 (K>=1024)
 
 
@@ -87,6 +99,12 @@ _afrag_ok = False
 # Keep a runtime A/B escape hatch until every native-grade cell is remeasured.
 _FUSED_UNPERMUTE = os.getenv(
     "VLLM_MOE_W2_FUSED_UNPERMUTE", "0") == "1"
+# Prefill uses the fused unpermute by default: the legacy path builds a
+# [T*top_k, H] f32 buffer (zero, scale, index_copy, sum: ~0.8 s of a 31k
+# prompt, PFP5). Both are deterministic; only the f32 summation order
+# differs. Decode keeps the legacy path. Opt out: ..._PREFILL_FUSED_UNPERMUTE=0
+_PREFILL_FUSED_UNPERMUTE = os.getenv(
+    "VLLM_MOE_W2_PREFILL_FUSED_UNPERMUTE", "1") == "1"
 # Diagnostic A/B only: DS4 declares swiglu_limit=10, which remains mandatory
 # by default. Setting this to 0 reproduces the historical W2 activation path
 # without changing the native/shared-expert path.
@@ -543,7 +561,7 @@ def _install_vq(ks) -> None:
     if not vq_enabled():
         return
     from vllm.model_executor.layers.quantization.utils import (
-        moe_w2_delta, moe_w2_vq)
+        moe_w2_delta, moe_w2_mma, moe_w2_vq)
     if moe_w2_delta.enabled() and not (
             moe_w2_delta.base_enabled() and not moe_w2_delta.split_enabled()
             and moe_w2_delta._STATIC_LIST and not _FP4_DOWN_ONLY):
@@ -555,21 +573,41 @@ def _install_vq(ks) -> None:
     raw = np.fromfile(os.environ["VLLM_MOE_W2_VQ"], dtype=np.uint8)
     P = raw.size // 8
     _vq_table = torch.from_numpy(raw).view(P, 8).to("cuda")
-    vfns = moe_w2_vq.make_launchers([k for k in ks if k % 256 == 0], P)
+    vks = [k for k in ks if k % 256 == 0]
+    vfns = moe_w2_vq.make_launchers(vks, P, tiers=(
+        ("vq", "vqmc4") if _VQ_PREFILL_MB == 16 else ("vq",)))
+    if _VQ_PREFILL_MB == 32:
+        pcfg = tuple(int(x) for x in os.getenv(
+            "VLLM_MOE_W2_VQ_PREFILL_CFG", "4,2,1,4").split(","))
+        vfns.update(moe_w2_vq.make_launchers(vks, P, cfg=pcfg,
+                                             tiers=("vqmc8",)))
+    if (_VQ_PREFILL_MB == 32 and _VQ_SMEM
+            and moe_w2_mma.dot_mode() == "e4m3"):
+        # SA64 fold: valid when both A groups cover whole 64-k blocks
+        sfns = moe_w2_vq.make_launchers_smem(
+            vks, P, sa64=(_G1 % 64 == 0 and _G2 % 64 == 0))
+        vfns.update(sfns)
+        f0 = next(iter(sfns.values()), None)
+        if f0 is not None:
+            _vqs_meta.update(rows=f0.rows, mt=f0.mt)
     vworst = moe_w2_vq.self_test(vfns, P)
     for (tier, K), fn in vfns.items():
-        _fns[("w2" if tier == "vq" else "w2mc4", K)] = (
+        key = {"vq": "w2", "vqs": "w2vqs"}.get(tier, "w2mc4")
+        _fns[(key, K)] = (
             lambda desc, n_rows, pairs, stream, f=fn:
             f(desc, _vq_table, n_rows, pairs, stream))
     for key in [k for k in _fns if k[0] == "w2mc4afrag"]:
         del _fns[key]
     _afrag_ok = False
     logger.info("moe_w2_cubit: VQ planes (%d patterns, %s): w2/w2mc4 served "
-                "by moe_w2_vq (%s dot, parity worst rel %.2e) for K=%s", P,
+                "by moe_w2_vq (%s dot, parity worst rel %.2e) for K=%s; "
+                "prefill %s", P,
                 os.environ["VLLM_MOE_W2_VQ"],
                 next(iter(vfns.values())).dot if vfns else "-",
                 max(vworst.values()) if vworst else float("nan"),
-                sorted(K for t, K in vfns if t == "vq"))
+                sorted(K for t, K in vfns if t == "vq"),
+                f"smem decode-once (rows {_vqs_meta['rows']}, "
+                f"{_vqs_meta['mt']} tokens)" if _vqs_meta else "vqmc8")
 
 
 # VLLM_MOE_W2_FP4_HOT=<dir>: the static FP4 set comes from a ranked hot-set
@@ -3056,6 +3094,7 @@ def _desc_build_kernel_prefill4(
     a1_rb, as1_rb, c13_rb, a2_rb, as2_rb, c2_rb,
     n_experts, pairs, cap6, mblock,
     BLOCK: tl.constexpr,
+    SUBS: tl.constexpr = 4,
 ):
     """Prefill variant of _desc_build_kernel (VLLM_MOE_W2_PREFILL_FP4):
     FP4-resident pairs divert to the w4 tier like decode, but the w4/w4q
@@ -3095,11 +3134,11 @@ def _desc_build_kernel_prefill4(
         tl.store(d + 4, c, mask=mask)
         tl.store(d + 5, m2, mask=mask)
     # w4 tables (sub-entry granularity: 4 x m<=4 rows per diverted pair)
-    for sub in tl.static_range(4):
+    for sub in tl.static_range(SUBS):
         rbase = base + sub * 4
         m4 = tl.where(live & is4, 4, 0).to(tl.int64)
         for gi in tl.static_range(2):
-            d = d_ptr + (2 + gi) * cap6 + (p * 4 + sub) * 6
+            d = d_ptr + (2 + gi) * cap6 + (p * SUBS + sub) * 6
             if gi == 0:
                 b, s, a, as_, c = (poolb + slot_c * slot_bytes, bs13,
                                    a1b_rm + rbase * a1_rb,
@@ -3128,6 +3167,7 @@ def _desc_build_kernel_w4s_prefill4(
     a1_rb, as1_rb, c13_rb, a2_rb, as2_rb, c2_rb,
     n_experts, pairs, cap8, mblock,
     BLOCK: tl.constexpr,
+    SUBS: tl.constexpr = 4,
 ):
     """Prefill variant of _desc_build_kernel_w4s: split-FP4 sub-entries
     (moe_w4q_mm, M<=4) at desc index p*4+sub for FP4-resident pairs. base/
@@ -3143,11 +3183,11 @@ def _desc_build_kernel_w4s_prefill4(
     is4 = slot >= 0
     base = p.to(tl.int64) * mblock
     ref = poolb + tl.maximum(slot, 0) * slot_bytes
-    for sub in tl.static_range(4):
+    for sub in tl.static_range(SUBS):
         rbase = base + sub * 4
         m4 = tl.where(live & is4, 4, 0).to(tl.int64)
         for gi in tl.static_range(2):
-            d = d_ptr + gi * cap8 + (p * 4 + sub) * 8
+            d = d_ptr + gi * cap8 + (p * SUBS + sub) * 8
             if gi == 0:
                 bb, rr, ss, a, as_, c = (
                     p13b + e * p13s, ref, s13b + e * s13s,
@@ -3452,7 +3492,8 @@ def _desc_build_kernel_base_delta_prefill4(
     fpoolb, fslot_bytes, off4_s13, off4_c2, off4_s2,
     a1_rb, as1_rb, c13_rb, a2_rb, as2_rb, c2_rb,
     n_experts, pairs, cap6, mblock,
-    BLOCK: tl.constexpr, DOWN4: tl.constexpr = False,
+    BLOCK: tl.constexpr,
+    SUBS: tl.constexpr = 4, DOWN4: tl.constexpr = False,
 ):
     """PREFILL variant of _desc_build_kernel_base_delta (prefill-FP4 over
     the base cache): FP4-resident pairs divert to the w4 tier exactly like
@@ -3503,12 +3544,12 @@ def _desc_build_kernel_base_delta_prefill4(
         else:
             tl.store(d + 5, m2, mask=mask)
     # w4 tables (sub-entries, FP4 pool sections)
-    for sub in tl.static_range(4):
+    for sub in tl.static_range(SUBS):
         rbase = base + sub * 4
         m4 = tl.where(live & is4, 4, 0).to(tl.int64)
         m4_13 = tl.where(live & is4_13, 4, 0).to(tl.int64)
         for gi in tl.static_range(2):
-            d = d_ptr + (2 + gi) * cap6 + (p * 4 + sub) * 6
+            d = d_ptr + (2 + gi) * cap6 + (p * SUBS + sub) * 6
             if gi == 0:
                 b, s, a, as_, c = (fs, fs + off4_s13,
                                    a1b_rm + rbase * a1_rb,
@@ -3540,6 +3581,7 @@ def _desc_build_kernel_base_delta_split_prefill4(
     a1_rb, as1_rb, c13_rb, a2_rb, as2_rb, c2_rb,
     n_experts, pairs, cap6, cap8, mblock,
     BLOCK: tl.constexpr,
+    SUBS: tl.constexpr = 4,
 ):
     """PREFILL variant of _desc_build_kernel_base_delta_split: quintal
     refinement read AGAINST the base slot, so a pair diverts to w4q only
@@ -3579,11 +3621,11 @@ def _desc_build_kernel_base_delta_split_prefill4(
         tl.store(d + 3, s, mask=mask)
         tl.store(d + 4, c, mask=mask)
         tl.store(d + 5, m2, mask=mask)
-    for sub in tl.static_range(4):     # w4s sub-entries (base + refinement)
+    for sub in tl.static_range(SUBS):     # w4s sub-entries (base + refinement)
         rbase = base + sub * 4
         m4 = tl.where(live & is4, 4, 0).to(tl.int64)
         for gi in tl.static_range(2):
-            d = d4s_ptr + gi * cap8 + (p * 4 + sub) * 8
+            d = d4s_ptr + gi * cap8 + (p * SUBS + sub) * 8
             if gi == 0:
                 bb, rr, ss, a, as_, c = (
                     bs, fs, bs + off_s13,
@@ -3602,6 +3644,30 @@ def _desc_build_kernel_base_delta_split_prefill4(
             tl.store(d + 5, c, mask=mask)
             tl.store(d + 6, m4, mask=mask)
             tl.store(d + 7, tl.zeros_like(m4), mask=mask)
+
+
+def _vqs_merge(d01: torch.Tensor, expert_blocks: torch.Tensor,
+               valid: torch.Tensor, pairs: int, mblock: int, group: int):
+    """Fold up to `group` consecutive mblock-row pairs of one expert into the
+    first pair's descriptor (w2-tier tables d01 = d[0:2], in place): m = the
+    group's valid rows (padding sits only at the end of an expert's run, so
+    the rows are contiguous), the folded pairs get m=0 (early exit). Pairs
+    with m=0 (miss / FP4-served / dead) stay 0. Eager prefill only."""
+    if pairs == 0:
+        return
+    dev = d01.device
+    cnt = valid[:pairs * mblock].view(pairs, mblock).sum(1)
+    eb = expert_blocks[:pairs]
+    idx = torch.arange(pairs, device=dev)
+    new = torch.ones(pairs, dtype=torch.bool, device=dev)
+    new[1:] = eb[1:] != eb[:-1]
+    start = torch.where(new, idx, torch.zeros_like(idx)).cummax(0).values
+    lead = (idx - start) % group == 0
+    gid = lead.cumsum(0) - 1
+    gsum = torch.zeros(pairs, dtype=cnt.dtype, device=dev).index_add_(0, gid, cnt)
+    m = d01[:, :pairs, 5]
+    m.copy_(torch.where(lead & (m > 0), gsum[gid].to(m.dtype),
+                        torch.zeros_like(m)))
 
 
 def _launch(tier: str, K: int, desc: torch.Tensor, n_rows: int, pairs: int,
@@ -4447,7 +4513,30 @@ def _moe_w2_forward(
         topk_weights = topk_weights * _gain_table(x.device)[layer_key][
             topk_ids.long()].to(topk_weights.dtype)
     with prefill_timers.span("moe_w2"):
-        y = _moe_w2_forward_timed(x, topk_weights, topk_ids, layer_key)
+        T = x.shape[0]
+        if (_PREFILL_SLICE > 0 and T > _PREFILL_SLICE
+                and not torch.cuda.is_current_stream_capturing()):
+            # big prefill chunk: the MoE runs in equal slices (each one stays
+            # on the prefill path), so its workspaces scale with the slice,
+            # not the chunk; the first slice makes the layer resident
+            n = -(-T // _PREFILL_SLICE)
+            step = -(-T // n)
+            y = torch.empty_like(x)
+            global _SLICE_SKIP_ENSURE
+            for a in range(0, T, step):
+                b = min(a + step, T)
+                # the first slice makes the WHOLE chunk's experts resident
+                # (one host sync per layer); the others skip the ensure
+                _SLICE_ENSURE_IDS[0] = topk_ids if a == 0 else None
+                _SLICE_SKIP_ENSURE = a > 0
+                try:
+                    y[a:b] = _moe_w2_forward_timed(
+                        x[a:b], topk_weights[a:b], topk_ids[a:b], layer_key)
+                finally:
+                    _SLICE_SKIP_ENSURE = False
+                    _SLICE_ENSURE_IDS[0] = None
+        else:
+            y = _moe_w2_forward_timed(x, topk_weights, topk_ids, layer_key)
     from vllm.model_executor.layers.quantization.utils import (
         moe_w2_vprefetch)
     moe_w2_vprefetch.after_moe(layer_key)
@@ -4465,6 +4554,14 @@ def _moe_w2_forward(
 # compounds over layers; the gain c = <y_q, y> / |y_q|^2, fitted per expert
 # on calibration tokens, is folded into the routing weights.
 _GAIN_PATH = os.getenv("VLLM_MOE_W2_GAIN", "")
+# Prefill chunks above this many tokens run the MoE in slices (0 = off).
+# prefill VRAM lending: the MoE workspaces persist at the largest slice,
+# so lend mode slices at LEND_T (big chunks grow only transient memory)
+_PREFILL_SLICE = int(os.getenv("VLLM_MOE_W2_PREFILL_SLICE", str(
+    int(os.getenv("VLLM_MOE_W2_LEND_T", "2048"))
+    if os.getenv("VLLM_MOE_W2_PREFILL_LEND", "off") != "off" else 8192)))
+_SLICE_SKIP_ENSURE = False
+_SLICE_ENSURE_IDS: list = [None]
 # FP4 slots serve only the DOWN projection; gate/up stay 2-bit (2-bit w13 +
 # FP4 w2 ~ 2.9 bpw for an all-FP4 set). Needs the base slot of every pair.
 # Over the base cache the FP4 slots then hold only [fp4_2|sc2] (a third of
@@ -4597,7 +4694,7 @@ def _moe_w2_forward_timed(
     # lowers it on low-concurrency configs so short prompts reach the
     # prefill path (and the ensure guarantee) — see _PREFILL_T.
     prefill = T > _PREFILL_T
-    mblock = 16 if prefill else _BLOCK
+    mblock = (_VQ_PREFILL_MB if vq_enabled() else 16) if prefill else _BLOCK
     hsplit = False
     if not prefill and st.get("base", False):
         from vllm.model_executor.layers.quantization.utils import (
@@ -4705,9 +4802,11 @@ def _moe_w2_forward_timed(
             btier.notify_capture()
             if tier is not None:
                 tier.notify_capture()
-        elif prefill:
-            moe_w2_anchor.note(btier, layer_key, topk_ids)
-            btier.ensure_resident(layer_key, topk_ids.view(-1))
+        elif prefill and not _SLICE_SKIP_ENSURE:
+            ens = (_SLICE_ENSURE_IDS[0] if _SLICE_ENSURE_IDS[0] is not None
+                   else topk_ids)
+            moe_w2_anchor.note(btier, layer_key, ens)
+            btier.ensure_resident(layer_key, ens.view(-1))
             if use_pf4 and _PREFILL_FP4_ENSURE:
                 # decode-class guarantee for the FP4 side too: fetch the
                 # chunk's routed set into the need-pool AFTER the base rows
@@ -4720,7 +4819,7 @@ def _moe_w2_forward_timed(
                                 "cache): eager chunk working sets fetched "
                                 "to both tiers (first call: layer %d, T=%d)",
                                 layer_key, T)
-                tier.ensure_resident(layer_key, topk_ids.view(-1))
+                tier.ensure_resident(layer_key, ens.view(-1))
         moe_w2_delta.mark_seen(btier.seen[layer_key], topk_ids.view(-1).long())
         from vllm.model_executor.layers.quantization.utils import (
             moe_w2_metrics)
@@ -4813,7 +4912,7 @@ def _moe_w2_forward_timed(
                 tier.pool.data_ptr(), tier.slot_bytes, tier.w13_bytes,
                 st["K13"], (st["K13"] // 32) * 4, 4 * st["K2"], st["K2"],
                 (st["K2"] // 32) * 4, 2 * st["K13"],
-                st["E"], pairs, cap * 6, d4s.shape[1] * 8, mblock, BLOCK=256)
+                st["E"], pairs, cap * 6, d4s.shape[1] * 8, mblock, BLOCK=256, SUBS=mblock // 4)
         elif use_pf4:
             # prefill-FP4 over the base cache, NON-split: w4 sub-entries
             # read full-FP4 sections from the need-pool slots.
@@ -4831,7 +4930,7 @@ def _moe_w2_forward_timed(
                 st["off4_s13"], st["off4_c2"], st["off4_s2"],
                 st["K13"], (st["K13"] // 32) * 4, 4 * st["K2"], st["K2"],
                 (st["K2"] // 32) * 4, 2 * st["K13"],
-                st["E"], pairs, cap * 6, mblock, BLOCK=256,
+                st["E"], pairs, cap * 6, mblock, BLOCK=256, SUBS=mblock // 4,
                 DOWN4=_FP4_DOWN_ONLY)
         elif use_w4s_base:
             fslot_row = tier.slot_table[layer_key]
@@ -4961,7 +5060,7 @@ def _moe_w2_forward_timed(
                 tier.slot_bytes, tier.w13_bytes,
                 st["K13"], (st["K13"] // 32) * 4, 4 * st["K2"], st["K2"],
                 (st["K2"] // 32) * 4, 2 * st["K13"],
-                st["E"], pairs, cap * 6, mblock, BLOCK=256)
+                st["E"], pairs, cap * 6, mblock, BLOCK=256, SUBS=mblock // 4)
         else:
             _desc_build_kernel[(triton.cdiv(pairs, 256),)](
                 expert_blocks, num_post, slot_row, d,
@@ -5013,6 +5112,13 @@ def _moe_w2_forward_timed(
     # a1f/a2f (desc built against a1f/a2f above) so the GEMM loads each m16k32
     # A-fragment in one LDG.128. Numerics bit-identical to mc4.
     w2tier = ("w2mc4afrag" if use_afrag else "w2mc4") if prefill else "w2"
+    if (prefill and _vqs_meta and mblock == _VQ_PREFILL_MB
+            and ("w2vqs", st["K13"]) in _fns and ("w2vqs", st["K2"]) in _fns
+            and st["N13"] % _vqs_meta["rows"] == 0
+            and st["N2"] % _vqs_meta["rows"] == 0):
+        _vqs_merge(d[0:2], expert_blocks, valid, pairs, mblock,
+                   _vqs_meta["mt"] // mblock)
+        w2tier = "w2vqs"
     # AFRAG repacks COMPLETE 16-row tiles. `slots` is moe_align's OVER-ALLOCATED
     # row count (sorted_ids.numel() = topk*T + E*15), NOT a multiple of 16; the
     # desc/kernel only ever touch the first `pairs*16` rows (num_post <= pairs*16),
@@ -5036,10 +5142,10 @@ def _moe_w2_forward_timed(
             _launch("w4", st["K13"], d[2], st["N13"], pairs, stream)
     elif use_pf4:
         if moe_w2_delta.split_enabled():
-            _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"], pairs * 4,
+            _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"], pairs * (mblock // 4),
                     stream)
         else:
-            _launch("w4", st["K13"], d[2], st["N13"], pairs * 4, stream)
+            _launch("w4", st["K13"], d[2], st["N13"], pairs * (mblock // 4), stream)
     act = ws["act"][:slots]
     if st.get("swiglu_limit") is None:
         torch.ops._C.silu_and_mul(act, ws["c13"][:slots])
@@ -5067,10 +5173,10 @@ def _moe_w2_forward_timed(
             _launch("w4", st["K2"], d[3], st["N2"], pairs, stream)
     elif use_pf4:
         if moe_w2_delta.split_enabled():
-            _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"], pairs * 4,
+            _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"], pairs * (mblock // 4),
                     stream)
         else:
-            _launch("w4", st["K2"], d[3], st["N2"], pairs * 4, stream)
+            _launch("w4", st["K2"], d[3], st["N2"], pairs * (mblock // 4), stream)
 
     # ---- weighted unpermute (pad slots masked out), DETERMINISTIC.
     # The old `out.index_add_(0, rows, c2*w)` scattered with atomics, so the
@@ -5082,7 +5188,7 @@ def _moe_w2_forward_timed(
     # gathers and reduces top_k in fixed order for each token/H tile. This
     # removes the previous [T*top_k,H] FP32 gath tensor (1.83 GiB at
     # T=9984, top_k=8, H=6144) and its equally large weighted temporary.
-    if not _FUSED_UNPERMUTE:
+    if not (_FUSED_UNPERMUTE or (prefill and _PREFILL_FUSED_UNPERMUTE)):
         w = topk_weights.reshape(-1)[sorted_ids.clamp(max=T * top_k - 1)]
         w = torch.where(valid, w, torch.zeros_like(w)).to(torch.float32)
         if miss_rows is not None:

@@ -256,7 +256,7 @@ extern "C" __global__ void __launch_bounds__({threads}, {minb})
 """
 
 # tier -> NT (token tiles of 8)
-_TIERS = {"vq": 1, "vqmc4": 2}
+_TIERS = {"vq": 1, "vqmc4": 2, "vqmc8": 4}
 
 
 def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),
@@ -324,6 +324,276 @@ def _launcher(fn, K, nb, wk, tier):
     return launch
 
 
+# ---- prefill: shared-memory decode-once kernel (tier "vqs") ---------------
+# One CTA = NB 16-row blocks x up to MT tokens of one descriptor. Per 64-k
+# block a cp.async S-stage pipeline brings the code bytes, activations
+# (64-byte rows, 16-byte chunks XOR-swizzled by row bit 1: conflict-free
+# fragment loads), activation scales and super-block scales into shared
+# memory; every 16-row block is decoded ONCE (one warp each) into double-
+# buffered mma A fragments and reused by all WT token warps (vs once per
+# 32-token pair in vqmc8). Warps tile WR (rows) x WT (tokens), no split-K, so
+# each output is one sequential k sum. SA64: the activation scale is constant
+# over each 64-k block (A groups of 64/128, the default), so the two k32
+# products fold as (p0 r0 + p1 r1) sa. Descriptors carry m <= MT valid rows.
+_SRC_SMEM = r"""
+__device__ __forceinline__ void cp16(void *s, const void *g) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((u32)__cvta_generic_to_shared(s)), "l"(g));
+}
+__device__ __forceinline__ void cp8(void *s, const void *g) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((u32)__cvta_generic_to_shared(s)), "l"(g));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+
+template <int K, int NB, int MT, int WR, int WT, int S, int P, int SA64>
+__device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
+  static_assert(S >= 3, "pipeline depth");
+  constexpr int NW = WR * WT, NTH = 32 * NW, KB = K / 64, G = K / 32, BB = 256;
+  constexpr int JB = NB / WR, NTW = MT / 8 / WT, AST = 64;
+  constexpr int SC = NB * BB, SA = MT * AST, SAS = MT * 8, SW = NB * 48;
+  constexpr int SS = SC + SA + SAS + SW;
+  extern __shared__ __align__(16) u8 sm[];
+  u64 *C = (u64 *)sm;
+  uint4 *Wd = (uint4 *)(sm + P * 8);                         // [2][NB][2][32]
+  float *Rs = (float *)(sm + P * 8 + 2 * NB * 64 * 16);      // [2][NB][2][16]
+  u8 *St = sm + P * 8 + 2 * NB * 64 * 16 + 2 * NB * 32 * 4;  // [S][SS]
+  const u64 *d = descs + blockIdx.y * 6;
+  const int m = (int)d[5];
+  if (m <= 0) return;
+  const u8 *A = (const u8 *)d[0];
+  const float *AS = (const float *)d[1];
+  const u8 *W = (const u8 *)d[2];
+  const u8 *WS = (const u8 *)d[3];
+  u16 *Cout = (u16 *)d[4];
+  const int n_rows = gridDim.x * NB * 16;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int gid = lane >> 2, tid = lane & 3;
+  const int nb0 = blockIdx.x * NB;
+  const int wr = warp % WR, wt = warp / WR;
+  for (int i = threadIdx.x; i < P; i += NTH) C[i] = tab[i];
+  auto issue = [&](int kb) {
+    u8 *st = St + (kb % S) * SS;
+    for (int i = threadIdx.x; i < NB * 16; i += NTH) {
+      const int j = i >> 4, c = i & 15;
+      cp16(st + j * BB + c * 16, W + ((size_t)(nb0 + j) * KB + kb) * BB + c * 16);
+    }
+    for (int i = threadIdx.x; i < MT * 4; i += NTH) {
+      const int t = i >> 2, c = i & 3;
+      if (t < m) cp16(st + SC + t * AST + ((c ^ (t & 2)) * 16), A + (size_t)t * K + kb * 64 + c * 16);
+    }
+    for (int t = threadIdx.x; t < MT; t += NTH)
+      if (t < m) cp8(st + SC + SA + t * 8, AS + (size_t)t * G + kb * 2);
+    for (int i = threadIdx.x; i < NB * 3; i += NTH) {
+      const int j = i / 3, c = i % 3;
+      cp16(st + SC + SA + SAS + j * 48 + c * 16,
+           WS + ((size_t)(nb0 + j) * (K / 256) + (kb >> 2)) * 48 + c * 16);
+    }
+  };
+  auto decode = [&](int kb) {
+    const u8 *st = St + (kb % S) * SS;
+    const int buf = kb & 1;
+#pragma unroll
+    for (int j = warp; j < NB; j += NW) {
+      const uint2 w = *(const uint2 *)(st + j * BB + lane * 8);
+      u32 a[2][2][2];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const u32 code = ((i < 2 ? w.x : w.y) >> (16 * (i & 1))) & 0xffffu;
+        u32 sg = code & 0x7fu;
+        sg |= (__popc(sg) & 1u) << 7;
+        const u64 v = C[code >> 7];
+        a[i >> 1][i & 1][0] = (u32)v ^ sgn4(sg);
+        a[i >> 1][i & 1][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
+      }
+      Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][0][1], a[0][1][0], a[0][1][1]);
+      Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][0][1], a[1][1][0], a[1][1][1]);
+      if (lane < 16) {
+        const u8 *s = st + SC + SA + SAS + j * 48;
+        const int T = (int)s[lane] - 128;
+        const u32 js = *((const u32 *)(s + 16) + (lane & 7));
+        const int r = lane >> 3;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int c = (kb & 3) * 2 + h;
+          Rs[((buf * NB + j) * 2 + h) * 16 + lane] = half_oct(T - (int)((js >> (2 * (2 * c + r))) & 3u));
+        }
+      }
+    }
+  };
+  const int live = min(NTW, max(0, (m - 8 * wt * NTW + 7) / 8));
+  float acc[NTW][JB][4];
+#pragma unroll
+  for (int q = 0; q < NTW; ++q)
+#pragma unroll
+    for (int j = 0; j < JB; ++j) acc[q][j][0] = acc[q][j][1] = acc[q][j][2] = acc[q][j][3] = 0.f;
+#pragma unroll
+  for (int s = 0; s < S - 1; ++s) {
+    if (s < KB) issue(s);
+    cp_commit();
+  }
+  cp_wait<S - 2>();
+  __syncthreads();
+  decode(0);
+  for (int kb = 0; kb < KB; ++kb) {
+    cp_wait<S - 3>();
+    __syncthreads();
+    if (kb + S - 1 < KB) issue(kb + S - 1);
+    cp_commit();
+    if (live > 0) {
+      const int buf = kb & 1;
+      const u8 *st = St + (kb % S) * SS;
+      uint4 f[JB][2];
+      float r[JB][2][2];
+#pragma unroll
+      for (int jj = 0; jj < JB; ++jj)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int j = wr * JB + jj;
+          f[jj][h] = Wd[((buf * NB + j) * 2 + h) * 32 + lane];
+          r[jj][h][0] = Rs[((buf * NB + j) * 2 + h) * 16 + gid];
+          r[jj][h][1] = Rs[((buf * NB + j) * 2 + h) * 16 + gid + 8];
+        }
+#pragma unroll
+      for (int q = 0; q < NTW; ++q) {
+        if (q >= live) break;
+        const int n = wt * NTW + q;
+        const int row = 8 * n + gid;
+        const u8 *a = st + SC + row * AST + (tid & 1) * 8;
+        const float *sp = (const float *)(st + SC + SA) + (8 * n + tid * 2) * 2;
+        u32 b[4];
+        float sa[2][2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint2 x = *(const uint2 *)(a + (((2 * h + (tid >> 1)) ^ (row & 2)) * 16));
+          b[2 * h] = x.x;
+          b[2 * h + 1] = x.y;
+          sa[h][0] = sp[h];
+          sa[h][1] = sp[2 + h];
+        }
+#pragma unroll
+        for (int jj = 0; jj < JB; ++jj) {
+          if (SA64) {
+            float p0[4], p1[4];
+            mma(p0, f[jj][0].x, f[jj][0].z, f[jj][0].y, f[jj][0].w, b[0], b[1]);
+            mma(p1, f[jj][1].x, f[jj][1].z, f[jj][1].y, f[jj][1].w, b[2], b[3]);
+            acc[q][jj][0] = fmaf(fmaf(p1[0], r[jj][1][0], p0[0] * r[jj][0][0]), sa[0][0], acc[q][jj][0]);
+            acc[q][jj][1] = fmaf(fmaf(p1[1], r[jj][1][0], p0[1] * r[jj][0][0]), sa[0][1], acc[q][jj][1]);
+            acc[q][jj][2] = fmaf(fmaf(p1[2], r[jj][1][1], p0[2] * r[jj][0][1]), sa[0][0], acc[q][jj][2]);
+            acc[q][jj][3] = fmaf(fmaf(p1[3], r[jj][1][1], p0[3] * r[jj][0][1]), sa[0][1], acc[q][jj][3]);
+          } else {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              float p[4];
+              mma(p, f[jj][h].x, f[jj][h].z, f[jj][h].y, f[jj][h].w, b[2 * h], b[2 * h + 1]);
+              acc[q][jj][0] = fmaf(p[0], sa[h][0] * r[jj][h][0], acc[q][jj][0]);
+              acc[q][jj][1] = fmaf(p[1], sa[h][1] * r[jj][h][0], acc[q][jj][1]);
+              acc[q][jj][2] = fmaf(p[2], sa[h][0] * r[jj][h][1], acc[q][jj][2]);
+              acc[q][jj][3] = fmaf(p[3], sa[h][1] * r[jj][h][1], acc[q][jj][3]);
+            }
+          }
+        }
+      }
+    }
+    if (kb + 1 < KB) decode(kb + 1);
+  }
+#pragma unroll
+  for (int q = 0; q < NTW; ++q) {
+    const int n = wt * NTW + q;
+    const int t0 = 8 * n + tid * 2, t1 = t0 + 1;
+#pragma unroll
+    for (int jj = 0; jj < JB; ++jj) {
+      const int row = (nb0 + wr * JB + jj) * 16 + gid;
+      if (t0 < m) {
+        Cout[(size_t)t0 * n_rows + row] = bf16(acc[q][jj][0]);
+        Cout[(size_t)t0 * n_rows + row + 8] = bf16(acc[q][jj][2]);
+      }
+      if (t1 < m) {
+        Cout[(size_t)t1 * n_rows + row] = bf16(acc[q][jj][1]);
+        Cout[(size_t)t1 * n_rows + row + 8] = bf16(acc[q][jj][3]);
+      }
+    }
+  }
+}
+"""
+
+_ENTRY_SMEM = r"""
+extern "C" __global__ void __launch_bounds__({threads}, 1)
+{name}(const u64 *descs, const u64 *tab) {{ wvqs<{K}, {NB}, {MT}, {WR}, {WT}, {S}, {P}, {SA64}>(descs, tab); }}
+"""
+
+# (NB, MT, WR, WT, S): 256 rows x 128 tokens, 8 warps (4 x 2), 3 stages
+SMEM_CFG = tuple(int(x) for x in os.getenv("VLLM_MOE_W2_VQ_SMEM_CFG",
+                                           "16,128,4,2,3").split(","))
+
+
+def smem_bytes(nb, mt, s, P=512):
+    return (P * 8 + 2 * nb * 64 * 16 + 2 * nb * 32 * 4
+            + s * (nb * 256 + mt * 64 + mt * 8 + nb * 48))
+
+
+def make_launchers_smem(ks, P=512, cfg=None, sa64=True) -> dict:
+    """{("vqs", K): fn(desc, table, n_rows, pairs, stream=None)}: the shared-
+    memory prefill kernel (e4m3 mma: SM89/SM120). Descriptors as the other
+    tiers, m <= MT rows; n_rows a multiple of 16 * NB. sa64: activation
+    scales constant per 64 k (A group >= 64)."""
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    nb, mt, wr, wt, st = cfg or SMEM_CFG
+    assert nb % wr == 0 and mt % (8 * wt) == 0 and st >= 3
+    torch.zeros(1, device="cuda")
+    cap = torch.cuda.get_device_capability()
+    arch = os.getenv("VLLM_MOE_W2_MMA_ARCH") or f"sm_{cap[0]}{cap[1]}"
+    src = moe_w2_mma._SRC + _SRC + _SRC_SMEM
+    names = {}
+    for k in ks:
+        if k % 256:
+            continue
+        name = f"moe_vqs_p{P}_k{k}_nb{nb}_mt{mt}_wr{wr}_wt{wt}_s{st}_a{int(sa64)}"
+        names[("vqs", k)] = name
+        src += _ENTRY_SMEM.format(threads=32 * wr * wt, name=name, K=k, NB=nb,
+                                  MT=mt, WR=wr, WT=wt, S=st, P=P,
+                                  SA64=int(sa64))
+    img = moe_w2_mma._compile(src, arch)
+    cu = moe_w2_cubit._driver()
+    mod = ctypes.c_void_p()
+    moe_w2_cubit._ck(cu.cuModuleLoadData(ctypes.byref(mod), img),
+                     "cuModuleLoadData moe_w2_vq smem")
+    moe_w2_mma._modules.append((mod, img))
+    sb = smem_bytes(nb, mt, st, P)
+    fns = {}
+    for key, name in names.items():
+        fn = ctypes.c_void_p()
+        moe_w2_cubit._ck(cu.cuModuleGetFunction(ctypes.byref(fn), mod,
+                                                name.encode()),
+                         f"cuModuleGetFunction {name}")
+        # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+        moe_w2_cubit._ck(cu.cuFuncSetAttribute(fn, 8, sb), f"smem {name}")
+        fns[key] = _launcher_smem(fn, key[1], nb, 32 * wr * wt, sb)
+        fns[key].dot, fns[key].mt, fns[key].sa64 = "e4m3", mt, sa64
+    return fns
+
+
+def _launcher_smem(fn, K, nb, threads, sb):
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    cu = moe_w2_cubit._driver()
+    rows = 16 * nb
+
+    def launch(desc, table, n_rows, pairs, stream=None):
+        if n_rows % rows:
+            raise ValueError(f"moe_w2_vq smem: n_rows={n_rows} not a multiple of {rows}")
+        if stream is None:
+            stream = torch.cuda.current_stream().cuda_stream
+        elif not isinstance(stream, int):
+            stream = stream.value or 0
+        args = [ctypes.c_uint64(desc.data_ptr()), ctypes.c_uint64(table.data_ptr())]
+        argv = (ctypes.c_void_p * 2)(*[ctypes.cast(ctypes.byref(x), ctypes.c_void_p)
+                                       for x in args])
+        moe_w2_cubit._ck(cu.cuLaunchKernel(fn, n_rows // rows, pairs, 1, threads, 1, 1,
+                                           sb, stream, argv, None), "launch moe_w2_vq smem")
+
+    launch.tier, launch.K, launch.rows = "vqs", K, rows
+    return launch
+
+
 def table_e4m3(C: torch.Tensor) -> torch.Tensor:
     """float [P, 8] (e2m1 units) -> uint8 [P, 8] e4m3 bytes."""
     return C.float().to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
@@ -374,7 +644,7 @@ def ref_weight(idx, sg, s, q, C):
     return v.view(N, -1) * torch.exp2(e).repeat_interleave(32, 1)
 
 
-def op_case(N, K, m, P, gen, dev="cuda"):
+def op_case(N, K, m, P, gen, dev="cuda", ag=32):
     """Random codes in the super-block format, e4m3 activations with per-32
     scales -> (desc, buffers, f32 reference [m, N], e4m3 table)."""
     K8, G = K // 8, K // 32
@@ -388,7 +658,8 @@ def op_case(N, K, m, P, gen, dev="cuda"):
     q = (2 * (H % 2)).to(torch.uint8)
     C = torch.rand(P, 8, generator=gen).to(dev) * 6
     a = (torch.randn(m, K, generator=gen).to(dev) * 2).to(torch.float8_e4m3fn)
-    a_s = torch.exp2(torch.randint(-4, 4, (m, G), generator=gen).float()).to(dev)
+    a_s = torch.exp2(torch.randint(-4, 4, (m, K // ag), generator=gen).float()).to(dev)
+    a_s = a_s.repeat_interleave(ag // 32, 1).contiguous()
     W = ref_weight(idx, sg, s, q, C)
     ref = (a.float() * a_s.repeat_interleave(32, 1)) @ W.t()
     plane, sp = pack_vq(idx, sg, s, q)
@@ -408,9 +679,13 @@ def self_test(fns: dict, P: int = 512, n_rows: int = 256) -> dict:
     gen = torch.Generator().manual_seed(0)
     out = {}
     for (tier, K), fn in fns.items():
-        for m in ((1, 4, 8) if tier == "vq" else (9, 16)):
-            desc, bufs, ref, tab = op_case(n_rows, K, m, P, gen)
-            fn(desc, tab, n_rows, 1)
+        rows = max(n_rows, getattr(fn, "rows", 0))
+        ms = {"vq": (1, 4, 8), "vqmc4": (9, 16),
+              "vqs": (5, 77, getattr(fn, "mt", 128))}.get(tier, (17, 32))
+        ag = 64 if getattr(fn, "sa64", False) else 32
+        for m in ms:
+            desc, bufs, ref, tab = op_case(rows, K, m, P, gen, ag=ag)
+            fn(desc, tab, rows, 1)
             torch.cuda.synchronize()
             rel = float((bufs[4].float() - ref).norm() / ref.norm())
             out[(tier, K, m)] = rel

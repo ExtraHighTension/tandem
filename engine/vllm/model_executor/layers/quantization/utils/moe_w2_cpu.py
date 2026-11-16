@@ -423,9 +423,12 @@ def arm(btier) -> None:
         # VLLM_MOE_W2_CPU_PIN=1: one engine thread per physical core, from
         # the top. Off by default: on p32 it cost 13% at concurrency 1
         # (80 -> 70 tok/s) and gained 5% at 8 (vLLM's own threads compete)
+        # Under TP every rank takes its own block of cores (rank 0 the top)
         cores = _core_cpus()
-        pin = (cores[-thr:] if os.getenv("VLLM_MOE_W2_CPU_PIN", "0") == "1"
-               and thr <= len(cores) else [-1] * thr)
+        w, r = moe_w2_ep.ids()
+        hi = len(cores) - r * thr
+        pin = (cores[hi - thr:hi] if os.getenv("VLLM_MOE_W2_CPU_PIN", "0")
+               == "1" and hi - thr >= 0 else [-1] * thr)
         cp = (ctypes.c_int * thr)(*pin)
         from vllm.model_executor.layers.quantization.utils import moe_w2_helper
         vq = moe_w2_cubit.vq_enabled()

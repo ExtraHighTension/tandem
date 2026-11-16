@@ -962,6 +962,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
+        # moe_w2 prefill VRAM lending: the profile's max-size dummy batch runs
+        # with the pool tail lent (as a big chunk would), returned after.
+        from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+        if not moe_w2_lend.enabled():
+            return self._profile_run_impl(randomize_inputs)
+        moe_w2_lend.step(1 << 30)
+        try:
+            return self._profile_run_impl(randomize_inputs)
+        finally:
+            moe_w2_lend.step(0)
+
+    def _profile_run_impl(self, randomize_inputs: bool = False) -> None:
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:

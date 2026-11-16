@@ -76,13 +76,17 @@ CUDA_HOME=$(dirname "$(dirname "$NVCC")")
 NVCC_VER=$("$NVCC" --version | grep -o 'release [0-9.]*' | cut -d' ' -f2)
 case $NVCC_VER in 13.*) ;; *) die "CUDA toolkit $NVCC_VER at $CUDA_HOME; need 13.x" ;; esac
 UV=$(command -v uv || { [ -x "$HOME/.local/bin/uv" ] && echo "$HOME/.local/bin/uv"; } || true)
-if command -v "$PY" > /dev/null && "$PY" -c 'import sys, venv, ensurepip; assert sys.version_info[:2] == (3, 12)' 2> /dev/null; then
+# a real venv probe: some python3.12 builds (e.g. uv's shim on PATH) import ensurepip but cannot make a venv
+VPROBE=$(mktemp -d)
+if command -v "$PY" > /dev/null && "$PY" -c 'import sys; assert sys.version_info[:2] == (3, 12)' 2> /dev/null \
+    && "$PY" -m venv "$VPROBE/v" > /dev/null 2>&1 && [ -x "$VPROBE/v/bin/pip" ]; then
   MKVENV=python; PYDESC=$("$PY" -V)
 elif [ -n "$UV" ]; then   # no python3.12, or no venv/ensurepip module (Debian/Ubuntu without python3.12-venv)
   MKVENV=uv; case $PY in python3.12) UVPY=3.12 ;; *) UVPY=$PY ;; esac; PYDESC="uv $("$UV" --version | cut -d' ' -f2), Python $UVPY"
 else
-  die "need Python 3.12 with its venv module ($PY; e.g. apt install python3.12-venv, or pyenv install 3.12) or uv (https://docs.astral.sh/uv/)"
+  rm -rf "$VPROBE"; die "need Python 3.12 with its venv module ($PY; e.g. apt install python3.12-venv, or pyenv install 3.12) or uv (https://docs.astral.sh/uv/)"
 fi
+rm -rf "$VPROBE"
 command -v g++ > /dev/null || die "g++ not found (build-essential): the CPU expert engine is compiled at first use"
 grep -qw avx2 /proc/cpuinfo || die "CPU without AVX2"
 ISA=avx2; grep -qw avx512f /proc/cpuinfo && ISA=avx512

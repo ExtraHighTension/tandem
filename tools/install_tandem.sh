@@ -147,12 +147,12 @@ DG=$SP/vllm/third_party/deep_gemm/_C.cpython-312-x86_64-linux-gnu.so
 cp "$DG_SO" "$DG"
 say "kernels: FlashInfer page-32 sparse MLA, DeepGEMM _C (128-row indexer pages)"
 
-# ---- 5. cubins, 6. launcher
+# ---- 5. cubins, 6. launcher (+ the TP link probe it runs)
 mkdir -p "$PREFIX/share/tandem"
 rm -rf "$PREFIX/share/tandem/cubins.new" && cp -r "$CUBINS" "$PREFIX/share/tandem/cubins.new"
 [ -d "$PREFIX/share/tandem/cubins" ] && mv "$PREFIX/share/tandem/cubins" "$PREFIX/share/tandem/cubins.old.$$"
 mv "$PREFIX/share/tandem/cubins.new" "$PREFIX/share/tandem/cubins"
-cp "$HERE/tandem_serve.sh" "$PREFIX/share/tandem/tandem_serve.sh"
+cp "$HERE/tandem_serve.sh" "$HERE/tp_link_probe.py" "$PREFIX/share/tandem/"
 cat > "$PREFIX/bin/tandem-serve" <<EOF
 #!/usr/bin/env bash
 # Tandem package launcher (written by install_tandem.sh). Arguments: KEY=value settings

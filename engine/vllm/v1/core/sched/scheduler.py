@@ -582,10 +582,13 @@ class Scheduler(SchedulerInterface):
         token_budget = self.max_num_scheduled_tokens
         # moe_w2 prefill VRAM lending: big chunks only while nothing decodes
         from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+        lend_defer = False
         if moe_w2_lend.enabled():
-            token_budget = moe_w2_lend.cap_tokens(token_budget, any(
-                r.num_computed_tokens >= r.num_prompt_tokens
-                for r in self.running))
+            decoding = any(r.num_computed_tokens >= r.num_prompt_tokens
+                           for r in self.running)
+            token_budget = moe_w2_lend.cap_tokens(token_budget, decoding)
+            # cold mode: decode-only steps after a big chunk (pacing)
+            lend_defer = moe_w2_lend.defer_prefill(decoding)
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
@@ -610,9 +613,9 @@ class Scheduler(SchedulerInterface):
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
-        defer_prefills = (
+        defer_prefills = ((
             throttle_prefills and not self.prefill_capacity_bound
-        ) and any(not r.is_prefill_chunk for r in self.running)
+        ) and any(not r.is_prefill_chunk for r in self.running)) or lend_defer
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1487,6 +1490,8 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
+        if moe_w2_lend.enabled():
+            moe_w2_lend.note_scheduled(scheduler_output, total_num_scheduled_tokens)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1981,6 +1986,8 @@ class Scheduler(SchedulerInterface):
         prompt_token_id_logprobs_dict = (
             model_runner_output.prompt_token_id_logprobs_dict
         )
+        from vllm.model_executor.layers.quantization.utils import moe_w2_lend
+        moe_w2_lend.note_done(scheduler_output)
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits

@@ -50,11 +50,18 @@
 #                         (16384 survives 94k prompts at BASE 65.5 on 96 GB; 32768 needs BASE <= 48 for attention and
 #                         is no faster. KV is fixed, so vLLM does not profile the prefill peak: a too-large
 #                         CHUNK + BASE pair boots, then OOMs on the first long prompt)
-#   LEND=idle|off         prefill VRAM lending, default idle on cards under 48 GB (LND1-7): chunks above LEND_T
-#                         (default 2048) borrow the expert cache's tail (keeps one layer) while nothing decodes,
+#   LEND=cold|idle|off    prefill VRAM lending, default cold on cards under 48 GB (LND1-7, CL1-CL4): prefill
+#                         chunks above LEND_T (default 2048) borrow the expert cache's tail (keeps one layer),
 #                         returned for decode; CHUNK then defaults to 8192 (4096 on 16 GB cards), MoE in LEND_T
-#                         slices. 4090 BASE 7: 16k/31k prompts that OOM at CHUNK 2048 run; 2x16 GB TP2: 31k prompt
-#                         48.8 -> 37.4 s; decode unchanged. LEND_GB caps the lent amount (default: all but one layer)
+#                         slices. cold: big chunks also run while others decode, paced: after each big step,
+#                         decode-only steps for COLD_RATIO x its time (default 1.0; VLLM_MOE_W2_LEND_COLD_RATIO).
+#                         32 GB card, 1 chat + 31k prompt: idle 44 s prefill with the chat at 0.5 tok/s; cold 31 s
+#                         with the chat at 15 tok/s (ratio 0.5: 24 s / 9 tok/s). idle: big chunks only while
+#                         nothing decodes. 4090 BASE 7: 16k/31k prompts that OOM at CHUNK 2048 run. LEND_GB caps
+#                         the lent amount (default: all but one layer)
+#   LINK=auto|p2p|shm     multi-GPU NCCL path: auto (default) probes once per board and caches the pick
+#                         (tools/tp_link_probe.py: all-reduce timed while host->GPU uploads run); shm sets
+#                         NCCL_P2P_DISABLE=1. vLLM's custom all-reduce (decode) keeps P2P either way
 #   VENV=<venv>           python env with the Tandem vLLM build
 #   HOST=<addr>           bind address (default: all interfaces; 127.0.0.1 = this machine only)
 #   ALLOW=<cidr,...>      serve only these clients, e.g. ALLOW=10.0.0.0/24,192.168.1.7 (loopback always
@@ -90,6 +97,14 @@ if [ "$NGPU" -gt 1 ]; then
   case $NGPU in 2|4|8) ;; *) echo "GPU=${GPU}: use 1, 2, 4 or 8 GPUs" >&2; exit 2 ;; esac
   export VLLM_MOE_W2_EP=1
   PAR=(--tensor-parallel-size "$NGPU")
+  # NCCL P2P vs SHM: probe once per board (all-reduce timed next to host->GPU uploads; cached in
+  # ~/.cache/tandem/link_probe.json). 2x PRO 6000 (EPYC board): P2P wins alone but loses under uploads, SHM -14% 94k TTFT
+  LINK=${LINK:-auto}
+  if [ "$LINK" = auto ]; then
+    LINK=$(CUDA_DEVICE_ORDER=PCI_BUS_ID "$VENV/bin/python" "$(dirname "$0")/tp_link_probe.py" --gpus "$GPU" 2>/dev/null | tail -1)
+    case $LINK in p2p|shm) echo "link probe: NCCL $LINK" >&2 ;; *) LINK=p2p; echo "link probe failed, NCCL p2p" >&2 ;; esac
+  fi
+  [ "$LINK" = shm ] && export NCCL_P2P_DISABLE=1
 fi
 [ -n "${RAM_GB:-}" ] && export VLLM_TANDEM_RAM_GB=$(awk "BEGIN{print ${RAM_GB} / ${NGPU}}")
 EG='{"use_thp":true}'
@@ -108,9 +123,10 @@ STEP_T=${STEP_T:-$([ -n "${SPEC_N:-}" ] || [ "${GPU_MIB:-99999}" -lt 49152 ] && 
 # prefill chunk: 16384 on 96 GB+ cards (PFS5: the MoE runs in 8k slices, next-layer experts prefetched; 94k prompt
 # 69.6 -> 24.1 s at BASE 65.5, decode unchanged); 4096 on smaller cards (not yet checked above that)
 # prefill VRAM lending: default on cards under 48 GB (LND1-7); chunk 8192 on 20 GB+ cards, 4096 on 16 GB
-LEND=${LEND:-$([ "${GPU_MIB:-99999}" -lt 49152 ] && echo idle || echo off)}
+LEND=${LEND:-$([ "${GPU_MIB:-99999}" -lt 49152 ] && echo cold || echo off)}
 if [ "$LEND" != off ]; then
-  export VLLM_MOE_W2_PREFILL_LEND=$LEND VLLM_MOE_W2_LEND_GB=${LEND_GB:-99} VLLM_MOE_W2_LEND_T=${LEND_T:-2048}
+  export VLLM_MOE_W2_PREFILL_LEND=$LEND VLLM_MOE_W2_LEND_GB=${LEND_GB:-99} VLLM_MOE_W2_LEND_T=${LEND_T:-2048} \
+         VLLM_MOE_W2_LEND_COLD_RATIO=${COLD_RATIO:-1.0}
   CHUNK=${CHUNK:-$([ "${GPU_MIB:-0}" -ge 20000 ] && echo 8192 || echo 4096)}
 fi
 CHUNK=${CHUNK:-$([ "${GPU_MIB:-0}" -ge 90000 ] && echo 16384 || echo 4096)}

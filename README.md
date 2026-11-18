@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.2.2
+# Tandem-vLLM 0.2.3
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -38,7 +38,7 @@ Supported GPUs:
 |---|---|---|---|
 | SM120 (Blackwell) | RTX 50xx, RTX PRO 6000 Blackwell | SM120 SASS (fastest) | RTX PRO 6000, RTX 5090 |
 | SM90 (Hopper) | H100, H200 | portable (Triton / mma.sync) | H200 |
-| SM89 (Ada) | RTX 40xx, RTX 6000 Ada, L40 | portable, e4m3 | RTX 6000 Ada |
+| SM89 (Ada) | RTX 40xx, RTX 6000 Ada, L40 | portable, e4m3 | RTX 6000 Ada, RTX 4090 |
 | SM86 (Ampere) | RTX 30xx, RTX A6000 | portable, f16 | RTX A6000, also limited to 24 GB (3090/4090 memory) |
 
 Every portable kernel is checked against a reference at boot. The KV cache is fp8 on every GPU. One 16 GB card does not fit: the non-expert weights
@@ -46,7 +46,8 @@ plus one double-buffered prefill layer need about 19–20 GiB. Two 16 GB cards f
 half of both (`GPU=0,1 BASE_GB=3.5 KV_GB=1`). A 24 GB card fits with `BASE_GB=7` and runs best with a second card
 as a helper GPU (see [Two GPUs](#two-gpus)). On cards under 48 GB a long prompt borrows part of the expert cache's
 VRAM while it prefills and gives it back for decode (`LEND`, on by default there); without it a 24 GB card runs out
-of memory on prompts of about 16k tokens.
+of memory on prompts of about 16k tokens. Other chats keep decoding while a long prompt prefills (at about half their
+speed).
 On a desktop CPU (two memory channels, fewer cores) the CPU's work on the missed experts sets the decode speed.
 
 For one user on a 16–32 GB card with 64–128 GB of RAM, use the sister project
@@ -138,7 +139,8 @@ that is pinning the experts in RAM.
 | `STEP_T=` | largest decode step in tokens (streams × (1+k)). Default 32 without a drafter, 8 with one. |
 | `NUM_SEQS=` | concurrent streams; default `STEP_T/(1+k)` |
 | `CHUNK=` | prefill chunk in tokens: 16384 on 96 GB cards, 4096 on 48 GB cards, 8192 on 20–32 GB cards and 4096 on 16 GB cards (with `LEND`). A too-large CHUNK + BASE pair boots, then runs out of memory on the first long prompt: lower `BASE_GB` by 5. |
-| `LEND=idle\|off` | prefill VRAM lending, default `idle` on cards under 48 GB: a prefill chunk above 2048 tokens borrows the expert cache's VRAM beyond one layer while no other request is decoding, and returns it before decode (refills from RAM). Decode speed is unchanged. |
+| `LEND=cold\|idle\|off` | prefill VRAM lending, default `cold` on cards under 48 GB: a prefill chunk borrows the expert cache's VRAM beyond one layer and returns it before decode (refills from RAM). `cold`: big chunks also run while other requests decode, and after each one the server runs decode-only steps for as long (`COLD_RATIO=1.0`; lower favors the long prompt). `idle`: chunks above 2048 tokens only while nothing decodes, so running chats nearly stop while a long prompt prefills. Decode speed is unchanged. |
+| `LINK=auto\|p2p\|shm` | two GPUs: NCCL path between the cards. `auto` (default) times both once per board and caches the pick in `~/.cache/tandem/link_probe.json`; on some boards the path through host memory is faster while experts upload. |
 | `KV_GB=`, `MAX_LEN=` | KV cache in GiB (default 4, about 140k tokens shared by all streams) and the per-request context length (default 32768; tested to 131072 with KV_GB=8). A longer `MAX_LEN` costs no VRAM. |
 | `RAM_GB=N` | pin only the N GiB of most-routed experts; read the rest from the package files |
 | `ENGRAM=files` | read Engram rows from the files instead of pinning 97 GiB of tables |
@@ -199,7 +201,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.2.2 |
+| model | status in 0.2.3 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4-Flash | runs on the engine with plain 2-bit experts; not packaged or validated |
@@ -221,6 +223,17 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
   experts, DSpark drafter support with offloaded experts, the lite package format and its loader, huge-page pinned
   stores, the helper GPU, portable expert kernels for SM90/SM89/SM86, and the port to vLLM 0.31 / DeepSeek-V4.1
   (SM120 attention fixes; split-KV sparse-MLA below SM90).
+
+## Changes in 0.2.3
+
+- Long prompts no longer stall running chats on cards under 48 GB (`LEND=cold`, the new default). One chat plus a
+  31k-token prompt: on a 32 GB card the chat keeps 15 tok/s instead of 0.5 (prompt 31 s instead of 44 s); on two
+  16 GB cards in tensor parallel 16 tok/s instead of 0.4 (prompt 71 s instead of 47 s); on an RTX 4090, 11 tok/s.
+- Fixed: on a 24 GB card, a long prompt arriving while another request decoded could run out of memory (0.2.2's
+  default `LEND=idle` too). Every prefill step above 256 tokens now borrows the expert cache's VRAM.
+- Fixed: a crash when lending started while expert uploads were still queued.
+- Two GPUs: the launcher picks the NCCL path (P2P or through host memory) with a one-time probe (`LINK`): on a 2× RTX
+  PRO 6000 EPYC board host memory wins, 94k prompt 14% faster.
 
 ## Changes in 0.2.2
 
@@ -257,7 +270,7 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.2.2
+## Not in 0.2.3
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Original-precision experts on the CPU (see [Models](#models)).

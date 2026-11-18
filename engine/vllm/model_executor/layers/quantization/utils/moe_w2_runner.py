@@ -110,7 +110,10 @@ def pre_forward(runner, scheduler_output, input_ids, num_scheduled_tokens,
     _w2m.mark("mgr_wait")
     from vllm.model_executor.layers.quantization.utils import moe_w2_lend
     if moe_w2_lend.enabled():
-        moe_w2_lend.step(int(scheduler_output.total_num_scheduled_tokens))
+        # V1: no per-request prefill state here; a step above LEND_MIN
+        # tokens is treated as a prefill (decode batches stay below it)
+        n = int(scheduler_output.total_num_scheduled_tokens)
+        moe_w2_lend.step(n, n)
     _zero_null_blocks(runner)
     from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
     if moe_w2_cubit._ROUTE_TRACE:
@@ -1596,7 +1599,13 @@ def v2_pre_forward(runner, input_batch) -> None:
         _gprof_add("mgr", time.perf_counter() - t0)
     from vllm.model_executor.layers.quantization.utils import moe_w2_lend
     if moe_w2_lend.enabled():
-        moe_w2_lend.step(int(num_tokens))
+        ctx = 0
+        pf = getattr(input_batch, "is_prefilling_np", None)
+        if pf is not None and pf.any():
+            n = len(pf)
+            ctx = int((input_batch.num_computed_tokens_np[:n][pf]
+                       + input_batch.num_scheduled_tokens[:n][pf]).max())
+        moe_w2_lend.step(int(num_tokens), ctx)
     _zero_null_blocks(runner)
     from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
     if moe_w2_cubit._ROUTE_TRACE:

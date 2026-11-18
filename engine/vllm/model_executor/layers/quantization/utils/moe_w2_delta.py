@@ -580,6 +580,17 @@ class DeltaTier:
             self._owner_li[s0:] = -1
             self._owner_ei[s0:] = -1
             self._owner_tick[s0:] = 0
+            # DIRECT_ASYNC: the manager may have queued fills into tail slots
+            # after this step's flush_fills; the next flush would write them
+            # into unmapped memory (and map the experts to lent slots). Their
+            # owners were just evicted above (served from host meanwhile).
+            if self._fill_queue:
+                drop = [f for f in self._fill_queue if f[2] >= s0]
+                if drop:
+                    self._fill_queue = [f for f in self._fill_queue if f[2] < s0]
+                    busy = self._busy_mask()
+                    for _li, _ei, sl in drop:
+                        busy[sl] = False
             lset = set(lent)
             self._free = [x for x in self._free if x not in lset]
             torch.cuda.synchronize()

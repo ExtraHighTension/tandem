@@ -362,7 +362,13 @@ _exl3_delta_abi_checked = False
 # two (per_token_group_quant_fp8's platform default on this stack, i.e.
 # what the retired a128 lineage actually served).
 #
-# DEFAULTS = 128/128/UE8M0: the measured-best combination. The activation-
+# DEFAULTS = 32/32/f32 since 0.2.4 (PR1/PR2/SP1-SP3, 2026-11-20, V4.1 1017):
+# same-token KL on ref_1017 (8,505 positions, deterministic) 0.1506 -> 0.1490
+# (K=0) and 0.0989 -> 0.0974 (K=64) on SM120, 0.1500 -> 0.1489 on SM90; decode
+# -0.7% (PRO 6000), -0.4% (4090), 0 (A6000, H200); prefill within 2%.
+# W1 accuracy unchanged. The GSM8K-200 test below (DS4, 2026-10) is far
+# noisier than same-token KL; kept for the record.
+# FORMER DEFAULTS = 128/128/UE8M0: the measured-best combination. The activation-
 # precision handoff's plan A (per-32 groups) was built and E2E-FALSIFIED
 # here — GSM8K-200, 2x6000 quintal tau1.0, all with the identical stack:
 #   G1=128 G2=128 ue8m0 (a128-equivalent):  97.0%  122 tok  (flips 1<->1)
@@ -374,9 +380,15 @@ _exl3_delta_abi_checked = False
 # does not come from activation-scale granularity) and consistently cost
 # accuracy against the 2-bit/quintal weight planes. The envs stay for
 # format experiments; the per-32-capable kernels are the delivery.
-_G1 = int(os.getenv("VLLM_MOE_W2_A32_G1", "128"))
-_G2 = int(os.getenv("VLLM_MOE_W2_A32_G2", "128"))
-_A32_UE8M0 = os.getenv("VLLM_MOE_W2_A32_UE8M0", "1") == "1"
+_G1 = int(os.getenv("VLLM_MOE_W2_A32_G1", "32"))
+_G2 = int(os.getenv("VLLM_MOE_W2_A32_G2", "32"))
+_A32_UE8M0 = os.getenv("VLLM_MOE_W2_A32_UE8M0", "0") == "1"
+# EVAL ONLY (precision study PR2): run each expert GEMM VLLM_EVAL_A_PASSES
+# times, every pass on the e4m3 rounding residual of the previous ones, and
+# sum the outputs: 2 passes ~ 6-7 mantissa bits of activation, an A16-like
+# ceiling with the production kernels. Costs a full extra GEMM per pass.
+_EVAL_A_PASSES = int(os.getenv("VLLM_EVAL_A_PASSES", "1"))
+_eval_apass_n = [0]
 assert _G1 in (32, 64, 128) and _G2 in (32, 64, 128), (_G1, _G2)
 
 
@@ -5124,9 +5136,23 @@ def _moe_w2_forward_timed(
     # desc/kernel only ever touch the first `pairs*16` rows (num_post <= pairs*16),
     # so repack exactly that tile-aligned region. Rows [pairs*16:slots] are unused
     # filler (never read). Capacity is fine: pairs*16 <= slots <= a1.shape[0]-4.
-    if use_afrag:
-        _afrag_repack(ws["a1"], ws["a1f"], pairs, st["K13"])
-    _launch(w2tier, st["K13"], d[0], st["N13"], pairs, stream)
+    def _gemm1():
+        if use_afrag:
+            _afrag_repack(ws["a1"], ws["a1f"], pairs, st["K13"])
+        _launch(w2tier, st["K13"], d[0], st["N13"], pairs, stream)
+        if tier is not None and not prefill:
+            if use_w4s:
+                _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"], pairs,
+                        stream)
+            else:
+                _launch("w4", st["K13"], d[2], st["N13"], pairs, stream)
+        elif use_pf4:
+            if moe_w2_delta.split_enabled():
+                _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"],
+                        pairs * (mblock // 4), stream)
+            else:
+                _launch("w4", st["K13"], d[2], st["N13"], pairs * (mblock // 4),
+                        stream)
     # split-FP4 dispatch: both residency modes fill ws["desc4s"] (classic:
     # _desc_build_kernel_w4s against resident planes; base cache:
     # _desc_build_kernel_base_delta_split against the coupled base slots).
@@ -5134,18 +5160,31 @@ def _moe_w2_forward_timed(
     # 16-token pair -> grid pairs*4), see _desc_build_kernel_prefill4.
     use_w4s = (tier is not None and not prefill
                and moe_w2_delta.split_enabled())
-    if tier is not None and not prefill:
-        if use_w4s:
-            _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"], pairs,
-                    stream)
-        else:
-            _launch("w4", st["K13"], d[2], st["N13"], pairs, stream)
-    elif use_pf4:
-        if moe_w2_delta.split_enabled():
-            _launch("w4q", st["K13"], ws["desc4s"][0], st["N13"], pairs * (mblock // 4),
-                    stream)
-        else:
-            _launch("w4", st["K13"], d[2], st["N13"], pairs * (mblock // 4), stream)
+    _apass = _EVAL_A_PASSES > 1 and not cpu_on
+    _gemm1()
+    if _apass:
+        acc = ws["c13"][:slots].float()
+        r = x
+        for _ in range(_EVAL_A_PASSES - 1):
+            r = (r.float() - xq[:T].float()
+                 * ws["xs"][:T].repeat_interleave(32, 1)).to(x.dtype)
+            _quant_a32(r, xq[:T], ws["xs"][:T], _G1)
+            torch.index_select(xq.view(torch.uint8), 0, rows,
+                               out=ws["a1"][:slots].view(torch.uint8))
+            torch.index_select(ws["xs"], 0, rows, out=ws["as1"][:slots])
+            ws["c13"][:slots].zero_()
+            _gemm1()
+            acc += ws["c13"][:slots].float()
+            if (_eval_apass_n[0] < 3
+                    and not torch.cuda.is_current_stream_capturing()):
+                _eval_apass_n[0] += 1
+                logger.info("VLLM_EVAL_A_PASSES: layer %s T=%d prefill=%s "
+                            "pass-2 / pass-1 output norm %.4f, x resid %.4f",
+                            layer_key, T, prefill,
+                            float(ws["c13"][:slots].float().norm()
+                                  / (acc - ws["c13"][:slots].float()).norm()),
+                            float(r.float().norm() / x.float().norm()))
+        ws["c13"][:slots].copy_(acc)
     act = ws["act"][:slots]
     if st.get("swiglu_limit") is None:
         torch.ops._C.silu_and_mul(act, ws["c13"][:slots])
@@ -5163,20 +5202,36 @@ def _moe_w2_forward_timed(
     # mid-pipeline requant (group _G2, default 32 — the a128-era group-128
     # requant here was one of the two activation-precision gaps vs native)
     _quant_a32(act, ws["a2"][:slots], ws["as2"][:slots], _G2)
-    if use_afrag:
-        _afrag_repack(ws["a2"], ws["a2f"], pairs, st["K2"])
-    _launch(w2tier, st["K2"], d[1], st["N2"], pairs, stream)
-    if tier is not None and not prefill:
-        if use_w4s:
-            _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"], pairs, stream)
-        else:
-            _launch("w4", st["K2"], d[3], st["N2"], pairs, stream)
-    elif use_pf4:
-        if moe_w2_delta.split_enabled():
-            _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"], pairs * (mblock // 4),
-                    stream)
-        else:
-            _launch("w4", st["K2"], d[3], st["N2"], pairs * (mblock // 4), stream)
+
+    def _gemm2():
+        if use_afrag:
+            _afrag_repack(ws["a2"], ws["a2f"], pairs, st["K2"])
+        _launch(w2tier, st["K2"], d[1], st["N2"], pairs, stream)
+        if tier is not None and not prefill:
+            if use_w4s:
+                _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"], pairs,
+                        stream)
+            else:
+                _launch("w4", st["K2"], d[3], st["N2"], pairs, stream)
+        elif use_pf4:
+            if moe_w2_delta.split_enabled():
+                _launch("w4q", st["K2"], ws["desc4s"][1], st["N2"],
+                        pairs * (mblock // 4), stream)
+            else:
+                _launch("w4", st["K2"], d[3], st["N2"], pairs * (mblock // 4),
+                        stream)
+    _gemm2()
+    if _apass:
+        acc = ws["c2"][:slots].float()
+        r = act
+        for _ in range(_EVAL_A_PASSES - 1):
+            r = (r.float() - ws["a2"][:slots].float()
+                 * ws["as2"][:slots].repeat_interleave(32, 1)).to(act.dtype)
+            _quant_a32(r, ws["a2"][:slots], ws["as2"][:slots], _G2)
+            ws["c2"][:slots].zero_()
+            _gemm2()
+            acc += ws["c2"][:slots].float()
+        ws["c2"][:slots].copy_(acc)
 
     # ---- weighted unpermute (pad slots masked out), DETERMINISTIC.
     # The old `out.index_add_(0, rows, c2*w)` scattered with atomics, so the

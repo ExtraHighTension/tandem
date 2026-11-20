@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.2.3
+# Tandem-vLLM 0.2.4
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -201,7 +201,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.2.3 |
+| model | status in 0.2.4 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4-Flash | runs on the engine with plain 2-bit experts; not packaged or validated |
@@ -223,6 +223,13 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
   experts, DSpark drafter support with offloaded experts, the lite package format and its loader, huge-page pinned
   stores, the helper GPU, portable expert kernels for SM90/SM89/SM86, and the port to vLLM 0.31 / DeepSeek-V4.1
   (SM120 attention fixes; split-KV sparse-MLA below SM90).
+
+## Changes in 0.2.4
+
+- Slightly better output quality: the expert kernels quantize their inputs in groups of 32 values with exact scales
+  (was 128 with power-of-two scales). Same-token KL to the original model 0.1506 → 0.1490, and 0.0989 → 0.0974
+  with `FP4_TOP=64`; also on an H200 (0.1500 → 0.1489). Speed unchanged within 1% on RTX PRO 6000, 4090, A6000
+  and H200. `VLLM_MOE_W2_A32_G1=128 VLLM_MOE_W2_A32_G2=128 VLLM_MOE_W2_A32_UE8M0=1` restores the 0.2.3 behavior.
 
 ## Changes in 0.2.3
 
@@ -270,7 +277,7 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.2.3
+## Not in 0.2.4
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Original-precision experts on the CPU (see [Models](#models)).

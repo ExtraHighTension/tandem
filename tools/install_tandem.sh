@@ -106,7 +106,9 @@ else
   say "installing vllm==$VLLM_VER (several GB)"
   if [ "$MKVENV" = uv ]; then
     "$UV" venv -q --seed --python "$UVPY" "$PREFIX"
-    "$UV" pip install -q --python "$VPY" "vllm==$VLLM_VER" ninja
+    # copy, not uv's default hardlinks into its cache: the engine files below are written over
+    # wheel files, and a hardlinked file would change uv's cache and every other venv made from it
+    UV_LINK_MODE=copy "$UV" pip install -q --python "$VPY" "vllm==$VLLM_VER" ninja
   else
     "$PY" -m venv "$PREFIX"
     "$VPY" -m pip install -q --upgrade pip
@@ -130,7 +132,8 @@ for f in $FILES; do
   dst=$SP/$f
   mkdir -p "$(dirname "$dst")"
   [ -e "$dst" ] && [ ! -e "$dst.orig" ] && cp -p "$dst" "$dst.orig"
-  if [ -e "$SRC/$f" ]; then cp "$SRC/$f" "$dst"; else rm -f "$dst"; fi
+  # replace via a new file (a fresh inode): never write through a hardlink into a shared cache
+  if [ -e "$SRC/$f" ]; then cp "$SRC/$f" "$dst.tandem-new" && mv -f "$dst.tandem-new" "$dst"; else rm -f "$dst"; fi
   n=$((n + 1))
 done
 say "engine: $n files from $SRC"
@@ -144,7 +147,7 @@ fi
 mkdir -p "$(dirname "$JIT")" && touch "$(dirname "$JIT")/.sparse_mla_sm120.dsv41"
 DG=$SP/vllm/third_party/deep_gemm/_C.cpython-312-x86_64-linux-gnu.so
 [ -e "$DG.orig" ] || cp -p "$DG" "$DG.orig"
-cp "$DG_SO" "$DG"
+cp "$DG_SO" "$DG.tandem-new" && mv -f "$DG.tandem-new" "$DG"
 say "kernels: FlashInfer page-32 sparse MLA, DeepGEMM _C (128-row indexer pages)"
 
 # ---- 5. cubins, 6. launcher (+ the TP link probe it runs)

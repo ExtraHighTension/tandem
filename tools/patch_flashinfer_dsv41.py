@@ -29,6 +29,7 @@ aside so the module is rebuilt from the patched sources.
 """
 import argparse
 import ast
+import os
 import pathlib
 import shutil
 
@@ -44,7 +45,11 @@ def patch(path: pathlib.Path, old: str, new: str) -> None:
     orig = path.with_name(path.name + ".orig")
     if not orig.exists():
         shutil.copyfile(path, orig)
-    path.write_text(s.replace(old, new))
+    # new file + rename (fresh inode): a uv-hardlinked source must not change uv's cache
+    tmp = path.with_name(path.name + ".tandem-new")
+    tmp.write_text(s.replace(old, new))
+    shutil.copymode(path, tmp)
+    os.replace(tmp, path)
     print(f"patched {path.name}: {old.strip().splitlines()[0][:70]!r}")
 
 

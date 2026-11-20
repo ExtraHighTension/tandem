@@ -230,6 +230,10 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
   (was 128 with power-of-two scales). Same-token KL to the original model 0.1506 → 0.1490, and 0.0989 → 0.0974
   with `FP4_TOP=64`; also on an H200 (0.1500 → 0.1489). Speed unchanged within 1% on RTX PRO 6000, 4090, A6000
   and H200. `VLLM_MOE_W2_A32_G1=128 VLLM_MOE_W2_A32_G2=128 VLLM_MOE_W2_A32_UE8M0=1` restores the 0.2.3 behavior.
+- Installer fix: when it used `uv` (no Python 3.12 venv module), writing the Tandem files also changed the vLLM and
+  FlashInfer files inside uv's package cache (uv hardlinks them into venvs), and so in other venvs made with uv. It
+  now installs with copies and replaces files instead of writing into them. If you installed 0.2.0-0.2.3 that way,
+  run `uv cache clean vllm flashinfer-python` and recreate other uv venvs that hold vLLM 0.31.0.
 
 ## Changes in 0.2.3
 

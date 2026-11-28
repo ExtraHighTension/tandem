@@ -258,6 +258,20 @@ extern "C" __global__ void __launch_bounds__({threads}, {minb})
 # tier -> NT (token tiles of 8)
 _TIERS = {"vq": 1, "vqmc4": 2, "vqmc8": 4}
 
+# Decode tier ("vq", 1-8 tokens) launch config (nb 16-row blocks per CTA, wk warps over K, -, min blocks/SM).
+# The shared 2-bit default (VLLM_MOE_W2_MMA_CFG 4,4) leaves ~1 CTA per SM at decode's 1-4 pairs; one 16-row block
+# per CTA streams more bytes in flight. Cold-weight microbench, 1x PRO 6000, 1 token, 1/2/3/4 pairs:
+# K=5120 N=4608 4,4: 10.9/20.0/22.0/23.7 us -> 1,4: 7.0/13.1/16.1/19.6; K=2304 N=5120: 5.5/6.6/10.5/12.2 ->
+# 4.5/5.4/8.4/10.8 (parity unchanged). Other tiers keep VLLM_MOE_W2_MMA_CFG. Default measured on SM120 only;
+# other archs keep the shared config until measured there.
+_VQ_CFG_ENV = os.getenv("VLLM_MOE_W2_VQ_CFG")
+
+
+def _vq_cfg(cap):
+    if _VQ_CFG_ENV:
+        return tuple(int(x) for x in _VQ_CFG_ENV.split(","))
+    return (1, 4, 1, 4) if cap[0] == 12 else moe_w2_mma._CFG
+
 
 def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),
                    dot=None) -> dict:
@@ -266,9 +280,7 @@ def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),
     dot: "e4m3" (SM89, SM120) or "f16" (SM80/86, SM90), default
     moe_w2_mma.dot_mode() (VLLM_MOE_W2_MMA_DOT)."""
     from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
-    cfg = cfg or moe_w2_mma._CFG
-    nb, wk = cfg[:2]
-    minb = cfg[3] if len(cfg) > 3 else 1
+    ucfg = cfg
     torch.zeros(1, device="cuda")
     cap = torch.cuda.get_device_capability()
     dot = dot or moe_w2_mma.dot_mode()
@@ -276,7 +288,12 @@ def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),
     arch = os.getenv("VLLM_MOE_W2_MMA_ARCH") or f"sm_{cap[0]}{cap[1]}"
     src = moe_w2_mma._SRC + _SRC
     names = {}
+    tcfg = {}
     for tier in tiers:
+        cfg = ucfg or (_vq_cfg(cap) if tier == "vq" else moe_w2_mma._CFG)
+        nb, wk = cfg[:2]
+        minb = cfg[3] if len(cfg) > 3 else 1
+        tcfg[tier] = (nb, wk)
         for k in ks:
             if k % 256:
                 continue
@@ -297,7 +314,7 @@ def make_launchers(ks, P=512, cfg=None, tiers=("vq", "vqmc4"),
         moe_w2_cubit._ck(cu.cuModuleGetFunction(ctypes.byref(fn), mod,
                                                 name.encode()),
                          f"cuModuleGetFunction {name}")
-        fns[key] = _launcher(fn, key[1], nb, wk, key[0])
+        fns[key] = _launcher(fn, key[1], *tcfg[key[0]], key[0])
         fns[key].dot = dot
     return fns
 

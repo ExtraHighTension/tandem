@@ -147,8 +147,9 @@ inline __m512 exp16(__m512 x) {
 // g = silu(min(gate, lim)) * clamp(up, +-lim) for 64 values, then prep_kb
 // (vq: the natural-order layout of prep_kb_vq)
 inline void prep_kb_vq(const float* x, ActQ& o, int kb);
+inline void prep_kb_fp4(const float* x, ActQ& o, int kb);
 inline void act_kb(const float* gate, const float* up, float lim, ActQ& o, int kb,
-                   bool vq = false) {
+                   bool vq = false, bool f4 = false) {
   alignas(64) float g[64];
   __m512 L = _mm512_set1_ps(lim), NL = _mm512_set1_ps(-lim), one = _mm512_set1_ps(1.f);
   for (int i = 0; i < 4; i++) {
@@ -158,6 +159,7 @@ inline void act_kb(const float* gate, const float* up, float lim, ActQ& o, int k
     _mm512_store_ps(g + 16 * i, _mm512_mul_ps(_mm512_div_ps(gt, _mm512_add_ps(one, e)), u));
   }
   if (vq) prep_kb_vq(g, o, kb);
+  else if (f4) prep_kb_fp4(g, o, kb);
   else prep_kb(g, o, kb);
 }
 
@@ -318,6 +320,16 @@ constexpr int VQ_KMAX = 8192;
 #ifndef VQ_CP2
 #define VQ_CP2 2
 #endif
+// VQ1 (2026-11-22): AMD Zen 4/5 microcode the 8-lane gather; 8 scalar loads + inserts are faster there
+// (one core, one expert's w13: epyc 9534 3.54 -> 4.11 GB/s of codes at 1 token, x1.07 at 2; 7965WX x1.15;
+// bit-identical). Intel keeps the gather (untested here). -DVQ_SCALAR_LOADS=0/1 overrides.
+#ifndef VQ_SCALAR_LOADS
+#if defined(__znver4__) || defined(__znver5__)
+#define VQ_SCALAR_LOADS 1
+#else
+#define VQ_SCALAR_LOADS 0
+#endif
+#endif
 
 // 64 values of chunk kb -> int8 in natural order (aq + kb*64), -128 * lane
 // sums (ac + kb*16, the dpbusd start value), lane scales (asv + kb*16:
@@ -409,13 +421,29 @@ inline void gemv_vq(const uint8_t* plane, const uint8_t* sc, int K, int nb,
         __m512i sg = _mm512_or_si512(s7, _mm512_slli_epi16(parity16(s7, one16), 7));
         alignas(32) uint64_t sm[4];
         _mm256_store_si256((__m256i*)sm, _mm512_cvtepi16_epi8(sg));
+#if VQ_SCALAR_LOADS
+        alignas(64) uint16_t ixs[32];
+        _mm512_store_si512(ixs, _mm512_srli_epi16(P, 7));
+        const uint64_t* tq = (const uint64_t*)tab;
+#else
         __m512i ix = _mm512_srli_epi16(P, 7);
         __m512i ix32[2] = {_mm512_cvtepu16_epi32(_mm512_castsi512_si256(ix)),
                            _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(ix, 1))};
+#endif
         for (int r = 0; r < 4; r++) {
+#if VQ_SCALAR_LOADS
+          const uint16_t* q = ixs + 8 * r;
+          __m128i l0 = _mm_insert_epi64(_mm_cvtsi64_si128(tq[q[0]]), tq[q[1]], 1);
+          __m128i l1 = _mm_insert_epi64(_mm_cvtsi64_si128(tq[q[2]]), tq[q[3]], 1);
+          __m128i l2 = _mm_insert_epi64(_mm_cvtsi64_si128(tq[q[4]]), tq[q[5]], 1);
+          __m128i l3 = _mm_insert_epi64(_mm_cvtsi64_si128(tq[q[6]]), tq[q[7]], 1);
+          __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set_m128i(l1, l0)),
+                                         _mm256_set_m128i(l3, l2), 1);
+#else
           __m256i iv = (r & 1) ? _mm512_extracti64x4_epi64(ix32[r >> 1], 1)
                                : _mm512_castsi512_si256(ix32[r >> 1]);
           __m512i w = _mm512_i32gather_epi64(iv, (const void*)tab, 8);
+#endif
           w = _mm512_mask_sub_epi8(w, (__mmask64)sm[r], _mm512_setzero_si512(), w);
           const __m512i sel = v.rsel[rows[r]];
           for (int t = 0; t < NT; t++) {
@@ -448,6 +476,118 @@ inline void gemv_tokens_vq(const uint8_t* plane, const uint8_t* sc, int K, int n
     }
   }
 }
+
+// ---- FP4 rows (VLLM_MOE_W2_CPU_FP4: the FP4 tier's host slots, pack_fp4_fragment_major + pack_scales). The
+// fragment-major order is the 2-bit plane's with 2 codes per byte: block (nb, kb) = 512 bytes, zmm g (64 B) =
+// row group g (rows g and 8 + g), byte b: t = b/16, p = (b/2)%8 (half = p&1, k32 = (p>>1)&1, tile = p>>2),
+// e = b&1 (k4 pair 2e, 2e+1), low nibble k4 = 2e. So dword d = b/4 holds one (t, k32 = d&1, tile = (d>>1)&1).
+// Nibbles decode through a 16-entry table to u8 (2 * e2m1 + 12); dpbusd with int8 activations laid out per
+// nibble (lo / hi zmm, the same dword map) minus 12 * lane sums is the int dot. The x2 folds into asv (x0.5).
+#define W2E_FP4 1
+struct FP4Consts {
+  __m512i lut, nib;
+  __m512i sidx[8];      // lane d -> scale index k32*16 + tile*8 + g
+  uint8_t aidx[128];    // act k of (nibble n, byte b)
+  FP4Consts() {
+    static const int8_t mag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    alignas(64) uint8_t b[64];
+    for (int i = 0; i < 64; i++) { int n = i & 15; b[i] = (uint8_t)(12 + ((n & 8) ? -mag[n & 7] : mag[n & 7])); }
+    lut = _mm512_load_si512(b);
+    nib = _mm512_set1_epi8(15);
+    alignas(64) int32_t q[16];
+    for (int g = 0; g < 8; g++) {
+      for (int d = 0; d < 16; d++) q[d] = (d & 1) * 16 + ((d >> 1) & 1) * 8 + g;
+      sidx[g] = _mm512_load_si512(q);
+    }
+    for (int n = 0; n < 2; n++)
+      for (int bb = 0; bb < 64; bb++) {
+        int d = bb >> 2, i = bb & 3, t = d >> 2, k32 = d & 1, half = i >> 1, e = i & 1;
+        aidx[n * 64 + bb] = (uint8_t)(k32 * 32 + half * 16 + t * 4 + 2 * e + n);
+      }
+  }
+};
+const FP4Consts& FC() { static FP4Consts c; return c; }
+
+// 64 values of chunk kb -> int8 per nibble (aq + kb*128: lo zmm, hi zmm), 12 * lane sums (ac + kb*16), lane
+// scales x 0.5 (asv + kb*16)
+inline void prep_kb_fp4(const float* x, ActQ& o, int kb) {
+  const FP4Consts& c = FC();
+  __m512 v[4];
+  for (int i = 0; i < 4; i++) v[i] = _mm512_loadu_ps(x + 16 * i);
+  float m0 = std::max(_mm512_reduce_max_ps(_mm512_abs_ps(v[0])), _mm512_reduce_max_ps(_mm512_abs_ps(v[1])));
+  float m1 = std::max(_mm512_reduce_max_ps(_mm512_abs_ps(v[2])), _mm512_reduce_max_ps(_mm512_abs_ps(v[3])));
+  float s0 = m0 > 0.f ? m0 / 127.f : 1.f, s1 = m1 > 0.f ? m1 / 127.f : 1.f;
+  alignas(64) int32_t q[64];
+  for (int i = 0; i < 4; i++) {
+    __m512i t = _mm512_cvtps_epi32(_mm512_mul_ps(v[i], _mm512_set1_ps(1.f / (i < 2 ? s0 : s1))));
+    t = _mm512_max_epi32(_mm512_min_epi32(t, _mm512_set1_epi32(127)), _mm512_set1_epi32(-127));
+    _mm512_store_si512(q + 16 * i, t);
+  }
+  int8_t* aq = o.aq + (size_t)kb * 128;
+  int32_t* ac = o.ac + (size_t)kb * 16;
+  for (int l = 0; l < 16; l++) ac[l] = 0;
+  for (int i = 0; i < 128; i++) {
+    int8_t a = (int8_t)q[c.aidx[i]];
+    aq[i] = a;
+    ac[(i & 63) >> 2] += 12 * a;
+  }
+  float* asv = o.asv + (size_t)kb * 16;
+  for (int l = 0; l < 16; l++) asv[l] = 0.5f * ((l & 1) ? s1 : s0);
+}
+
+// rows [nb*16, nb*16 + 16) of y_t = W x_t for NT tokens of one expert (each zmm decoded once)
+template <int NT>
+inline void gemv_fp4(const uint8_t* plane, const uint8_t* sc, int K, int nb,
+                     const ActQ* const* a, float* const* y) {
+  const FP4Consts& c = FC();
+  const int KB = K / 64, KS = K / 32;
+  const uint8_t* pb = plane + (size_t)nb * KB * 512;
+  const uint8_t* sb = sc + (size_t)nb * KS * 16;
+  __m512 acc[NT][8];
+  for (int t = 0; t < NT; t++)
+    for (int g = 0; g < 8; g++) acc[t][g] = _mm512_setzero_ps();
+  for (int kb = 0; kb < KB; kb++) {
+    prefetch_kb(pb + (size_t)(kb + PF_KB) * 512);
+    prefetch_kb(pb + (size_t)(kb + PF_KB) * 512 + 256);
+    __m512 F0 = _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(sb + kb * 32))), 23));
+    __m512 F1 = _mm512_castsi512_ps(_mm512_slli_epi32(
+        _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(sb + kb * 32 + 16))), 23));
+    for (int g = 0; g < 8; g++) {
+      __m512i S = _mm512_loadu_si512(pb + (size_t)kb * 512 + 64 * g);
+      __m512i lo = _mm512_permutexvar_epi8(_mm512_and_si512(S, c.nib), c.lut);
+      __m512i hi = _mm512_permutexvar_epi8(_mm512_and_si512(_mm512_srli_epi16(S, 4), c.nib), c.lut);
+      __m512 ws = _mm512_permutex2var_ps(F0, c.sidx[g], F1);
+      for (int t = 0; t < NT; t++) {
+        const ActQ& A = *a[t];
+        __m512i d = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo,
+                                        _mm512_load_si512(A.aq + (size_t)kb * 128));
+        d = _mm512_dpbusd_epi32(d, hi, _mm512_load_si512(A.aq + (size_t)kb * 128 + 64));
+        d = _mm512_sub_epi32(d, _mm512_load_si512(A.ac + (size_t)kb * 16));
+        acc[t][g] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d),
+                                    _mm512_mul_ps(ws, _mm512_load_ps(A.asv + (size_t)kb * 16)), acc[t][g]);
+      }
+    }
+  }
+  for (int t = 0; t < NT; t++)
+    for (int g = 0; g < 8; g++) {
+      y[t][g] = _mm512_mask_reduce_add_ps((__mmask16)0x3333, acc[t][g]);
+      y[t][8 + g] = _mm512_mask_reduce_add_ps((__mmask16)0xCCCC, acc[t][g]);
+    }
+}
+
+inline void gemv_tokens_fp4(const uint8_t* plane, const uint8_t* sc, int K, int nb,
+                            const ActQ* const* a, float* const* y, int n) {
+  for (int i = 0; i < n; i += 4) {
+    switch (n - i < 4 ? n - i : 4) {
+      case 1: gemv_fp4<1>(plane, sc, K, nb, a + i, y + i); break;
+      case 2: gemv_fp4<2>(plane, sc, K, nb, a + i, y + i); break;
+      case 3: gemv_fp4<3>(plane, sc, K, nb, a + i, y + i); break;
+      default: gemv_fp4<4>(plane, sc, K, nb, a + i, y + i); break;
+    }
+  }
+}
+
 #elif defined(__AVX2__) && defined(__FMA__)
 // AVX2 (Zen2/Zen3): the 32 bytes of (nb, kb, g) are c = t*8 + p with
 // p = half + 2*k32 + 4*tile. unpack{lo,hi}_epi64 of the low / high nibbles
@@ -578,8 +718,9 @@ inline __m256 exp8(__m256 x) {
 // g = silu(min(gate, lim)) * clamp(up, +-lim) for 64 values, then prep_kb
 // (vq: the natural-order layout of prep_kb_vq)
 inline void prep_kb_vq(const float* x, ActQ& o, int kb);
+inline void prep_kb_fp4(const float* x, ActQ& o, int kb);
 inline void act_kb(const float* gate, const float* up, float lim, ActQ& o, int kb,
-                   bool vq = false) {
+                   bool vq = false, bool f4 = false) {
   alignas(32) float g[64];
   __m256 L = _mm256_set1_ps(lim), NL = _mm256_set1_ps(-lim), one = _mm256_set1_ps(1.f);
   for (int i = 0; i < 8; i++) {
@@ -589,6 +730,7 @@ inline void act_kb(const float* gate, const float* up, float lim, ActQ& o, int k
     _mm256_store_ps(g + 8 * i, _mm256_mul_ps(_mm256_div_ps(gt, _mm256_add_ps(one, e)), u));
   }
   if (vq) prep_kb_vq(g, o, kb);
+  else if (f4) prep_kb_fp4(g, o, kb);
   else prep_kb(g, o, kb);
 }
 
@@ -855,6 +997,119 @@ inline void gemv_tokens_vq(const uint8_t* plane, const uint8_t* sc, int K, int n
     }
   }
 }
+
+// ---- FP4 rows, AVX2 (layout as in the AVX-512 branch). Chunk (kb, g) = 64 bytes: S0 = t 0/1 (lane h), S1 =
+// t 2/3; in both, dword j of a lane = (k32 = j&1, tile = j>>1), the 2-bit kernel's map (its sca/scb scale
+// shuffles apply). X = table(lo / hi nibbles of S0, S1) as u8 (2 * e2m1 + 12); activations per X, lane, dword,
+// byte; |X| <= 24, so the four maddubs add in int16 (<= 24384) before one madd.
+#define W2E_FP4 1
+struct FP4Consts {
+  __m256i lut, nib;
+  uint8_t aidx[128];
+  FP4Consts() {
+    static const int8_t mag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    alignas(32) uint8_t b[32];
+    for (int i = 0; i < 32; i++) { int n = i & 15; b[i] = (uint8_t)(12 + ((n & 8) ? -mag[n & 7] : mag[n & 7])); }
+    lut = _mm256_load_si256((const __m256i*)b);
+    nib = _mm256_set1_epi8(15);
+    for (int x = 0; x < 4; x++)
+      for (int bb = 0; bb < 32; bb++) {
+        int h = bb >> 4, j = (bb >> 2) & 3, i = bb & 3, t = (x >> 1) * 2 + h, n = x & 1;
+        aidx[x * 32 + bb] = (uint8_t)((j & 1) * 32 + (i >> 1) * 16 + t * 4 + 2 * (i & 1) + n);
+      }
+  }
+};
+const FP4Consts& FC() { static FP4Consts c; return c; }
+
+inline void prep_kb_fp4(const float* x, ActQ& o, int kb) {
+  const FP4Consts& c = FC();
+  const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  __m256 v[8];
+  for (int i = 0; i < 8; i++) v[i] = _mm256_loadu_ps(x + 8 * i);
+  __m256 a0 = _mm256_and_ps(v[0], absm), a1 = _mm256_and_ps(v[4], absm);
+  for (int i = 1; i < 4; i++) {
+    a0 = _mm256_max_ps(a0, _mm256_and_ps(v[i], absm));
+    a1 = _mm256_max_ps(a1, _mm256_and_ps(v[4 + i], absm));
+  }
+  float m0 = hmax8(a0), m1 = hmax8(a1);
+  float s0 = m0 > 0.f ? m0 / 127.f : 1.f, s1 = m1 > 0.f ? m1 / 127.f : 1.f;
+  __m256 inv[2] = {_mm256_set1_ps(1.f / s0), _mm256_set1_ps(1.f / s1)};
+  alignas(32) int32_t q[64];
+  for (int i = 0; i < 8; i++) {
+    __m256i t = _mm256_cvtps_epi32(_mm256_mul_ps(v[i], inv[i >> 2]));
+    t = _mm256_max_epi32(_mm256_min_epi32(t, _mm256_set1_epi32(127)), _mm256_set1_epi32(-127));
+    _mm256_store_si256((__m256i*)(q + 8 * i), t);
+  }
+  int8_t* aq = o.aq + (size_t)kb * 128;
+  int32_t* ac = o.ac + (size_t)kb * 8;
+  for (int l = 0; l < 8; l++) ac[l] = 0;
+  for (int i = 0; i < 128; i++) {
+    int8_t a = (int8_t)q[c.aidx[i]];
+    aq[i] = a;
+    ac[(i >> 2) & 7] += 12 * a;
+  }
+  float* asv = o.asv + (size_t)kb * 8;
+  for (int l = 0; l < 8; l++) asv[l] = 0.5f * ((l & 1) ? s1 : s0);
+}
+
+template <int NT>
+inline void gemv_fp4(const uint8_t* plane, const uint8_t* sc, int K, int nb,
+                     const ActQ* const* a, float* const* y) {
+  const Consts& c0 = C();
+  const FP4Consts& c = FC();
+  const int KB = K / 64, KS = K / 32;
+  const uint8_t* pb = plane + (size_t)nb * KB * 512;
+  const uint8_t* sb = sc + (size_t)nb * KS * 16;
+  for (int g0 = 0; g0 < 8; g0 += 2) {
+    __m256 acc[2][NT];
+    for (int h = 0; h < 2; h++)
+      for (int t = 0; t < NT; t++) acc[h][t] = _mm256_setzero_ps();
+    for (int kb = 0; kb < KB; kb++) {
+      if (g0 == 0) { prefetch_kb(pb + (size_t)(kb + PF_KB) * 512); prefetch_kb(pb + (size_t)(kb + PF_KB) * 512 + 256); }
+      __m256i Y = _mm256_loadu_si256((const __m256i*)(sb + kb * 32));
+      __m256i W = _mm256_permute4x64_epi64(Y, 0x4E);
+      for (int h = 0; h < 2; h++) {
+        const int g = g0 + h;
+        const uint8_t* src = pb + (size_t)kb * 512 + 64 * g;
+        __m256i S0 = _mm256_loadu_si256((const __m256i*)src);
+        __m256i S1 = _mm256_loadu_si256((const __m256i*)(src + 32));
+        __m256i X[4] = {
+            _mm256_shuffle_epi8(c.lut, _mm256_and_si256(S0, c.nib)),
+            _mm256_shuffle_epi8(c.lut, _mm256_and_si256(_mm256_srli_epi16(S0, 4), c.nib)),
+            _mm256_shuffle_epi8(c.lut, _mm256_and_si256(S1, c.nib)),
+            _mm256_shuffle_epi8(c.lut, _mm256_and_si256(_mm256_srli_epi16(S1, 4), c.nib))};
+        __m256 ws = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_or_si256(_mm256_shuffle_epi8(Y, c0.sca[g]), _mm256_shuffle_epi8(W, c0.scb[g])), 23));
+        for (int t = 0; t < NT; t++) {
+          const ActQ& A = *a[t];
+          const __m256i* q = (const __m256i*)(A.aq + (size_t)kb * 128);
+          __m256i p = _mm256_maddubs_epi16(X[0], _mm256_load_si256(q));
+          for (int i = 1; i < 4; i++)
+            p = _mm256_add_epi16(p, _mm256_maddubs_epi16(X[i], _mm256_load_si256(q + i)));
+          __m256i d = _mm256_sub_epi32(_mm256_madd_epi16(p, c0.ones16),
+                                       _mm256_load_si256((const __m256i*)(A.ac + (size_t)kb * 8)));
+          acc[h][t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d),
+                                      _mm256_mul_ps(ws, _mm256_load_ps(A.asv + (size_t)kb * 8)), acc[h][t]);
+        }
+      }
+    }
+    for (int h = 0; h < 2; h++)
+      for (int t = 0; t < NT; t++) store_rows(acc[h][t], g0 + h, y[t]);
+  }
+}
+
+inline void gemv_tokens_fp4(const uint8_t* plane, const uint8_t* sc, int K, int nb,
+                            const ActQ* const* a, float* const* y, int n) {
+  for (int i = 0; i < n; i += 4) {
+    switch (n - i < 4 ? n - i : 4) {
+      case 1: gemv_fp4<1>(plane, sc, K, nb, a + i, y + i); break;
+      case 2: gemv_fp4<2>(plane, sc, K, nb, a + i, y + i); break;
+      case 3: gemv_fp4<3>(plane, sc, K, nb, a + i, y + i); break;
+      default: gemv_fp4<4>(plane, sc, K, nb, a + i, y + i); break;
+    }
+  }
+}
+
 #else
 #error "moe_w2_cpu needs AVX-512 VNNI + VBMI or AVX2 + FMA"
 #endif
@@ -894,12 +1149,38 @@ inline long idle_ms_cfg() {
   static const long v = [] { const char* e = getenv("VLLM_MOE_W2_CPU_IDLE_MS"); return e ? atol(e) : 50L; }();
   return v;
 }
+// VLLM_MOE_W2_CPU_SPIN_HOT=1: the spin stage does a little integer work per poll instead of `pause`, so the CPPC /
+// schedutil governor does not read the polling core as idle and drop its clock between a decode step's per-layer
+// jobs (the next job then starts on the low clock). 2 = also touch one cache line of a private 32 MB buffer per poll
+// (4 KB stride) to keep the memory path out of its idle states in the gaps. Idea and both modes: the upstream
+// vLLM-Moet MoET hybrid's CPU pool (MOE_B12X_POOL_SPIN_HOT, Apache-2.0). 0 (default) = pause.
+// epyc 9534 TP2 full FP4 (PP9/PP10): both modes slower, pinned or not (job prep 10 -> 30-50 us); keep 0.
+inline int spin_hot_cfg() {
+  static const int v = [] { const char* e = getenv("VLLM_MOE_W2_CPU_SPIN_HOT"); return e ? atoi(e) : 0; }();
+  return v;
+}
 struct IdleWait {
   long n = 0;
   std::chrono::steady_clock::time_point t0;
+  uint64_t acc = 0x9E3779B97F4A7C15ull;
+  size_t off = 0;
+  static uint8_t* trickle_buf() {
+    static uint8_t* b = [] { auto* p = static_cast<uint8_t*>(aligned_alloc(4096, size_t(32) << 20));
+                             if (p) memset(p, 1, size_t(32) << 20); return p; }();
+    return b;
+  }
   void reset() { n = 0; }
   void wait(long spin) {
-    if (++n <= spin) { cpu_relax(); return; }
+    if (++n <= spin) {
+      int hot = spin_hot_cfg();
+      if (!hot) { cpu_relax(); return; }
+      for (int i = 0; i < 16; ++i) acc = acc * 6364136223846793005ull + 1442695040888963407ull;
+      if (hot >= 2) {
+        if (uint8_t* b = trickle_buf()) { acc += b[off]; off = (off + 4096) & ((size_t(32) << 20) - 1); }
+      }
+      asm volatile("" : "+r"(acc));
+      return;
+    }
     auto now = std::chrono::steady_clock::now();
     if (n == spin + 1) t0 = now;
     long lim = idle_ms_cfg();
@@ -942,6 +1223,8 @@ struct Engine {
   float* h = nullptr;
   // vector codes (w2e_vq): u8 [P][8] pattern table, its scale
   uint8_t* vqtab = nullptr;
+  bool fp4 = false;             // w2e_fp4: rows are FP4-tier slots (gemv_fp4)
+  int row_div = 1;              // w2e_row_div: compact EP rows (expert e at row e / W)
   float vqcs = 0.f;
 
   // cold rows (w2e_cold): a layer whose host rows hold only its hot experts
@@ -1003,6 +1286,32 @@ struct Engine {
   bool dyn_sched = true;
   std::atomic<bool> stop{false};
   int phase = 0;
+  // CPU cache prefetch (w2e_pf): between jobs the pool streams the expected next experts' rows into its caches
+  // (the hybrid's prefetch job idea, upstream MoET cpu_moe_b12x.cpp; our own implementation). Phases 1 and 3
+  // then run a static row-slice split: thread t owns row blocks [nb*t/n_thr, nb*(t+1)/n_thr) of every expert,
+  // so the thread that prefetched a slice is the one that computes it (~300 KB per expert per thread at 60
+  // threads, inside its own L2). A real job aborts a running prefetch.
+  bool slice = false;
+  int pf_rank = 0;
+  std::mutex pf_mu2;
+  std::atomic<uint64_t> pf_req{0};
+  uint64_t pf_seen = 0;
+  int pf_key = 0, pf_n = 0, pf_e[64];
+  const uint8_t* pf_row[64];
+  int pf_nr = 0;
+  std::atomic<int> pf_abort{0};
+  int64_t pf_last = 0;
+  std::atomic<uint64_t> n_pfj{0}, n_pfa{0}, n_pfx{0}, pf_ns{0}, n_pfhit{0}, n_jx{0};
+  int pfd_key = -1, pfd_n = 0, pfd_e[64];   // the last prefetch run to the end (hit accounting)
+  // router-lookahead hint blocks (moe_w2_cpu.hint: hdr [n_keys][HDR] i32 = seq, -, count; ids [n_keys][stride]),
+  // polled by the master between jobs: the newest pending layer is prefetched; an aborted prefetch stays
+  // pending (resumed after the job), a layer's hint is retired once its job ran
+  const volatile int32_t* phdr = nullptr;
+  const volatile int32_t* pids = nullptr;
+  int pstride = 0;
+  std::vector<int32_t> pserved;
+  int pf_top = 8;                         // VLLM_MOE_W2_CPU_PF_TOP: prediction ranks prefetched
+  bool pf_dry = false;                    // VLLM_MOE_W2_CPU_PF_DRY=1: consume hints, prefetch nothing (A/B)
   std::vector<std::thread> th;
   std::thread master;
 
@@ -1033,6 +1342,45 @@ struct Engine {
   }
   uint64_t phase_ns[4] = {0, 0, 0, 0};    // master's wall time per phase
 
+  // phase 4: prefetch this thread's compute slices of the expected experts (codes + scales of its w13 row
+  // blocks, then its w2 row blocks) into L2; thread 0 (the master) aborts on a new job
+  void pf_units(int tid, int nb13, int nb2) {
+    const int b13 = H * 8, s13b = H / 2, b2 = I * 8, s2b = I / 2;
+    const long l13 = (long)nb13 * tid / n_thr, h13 = (long)nb13 * (tid + 1) / n_thr;
+    const long l2 = (long)nb2 * tid / n_thr, h2 = (long)nb2 * (tid + 1) / n_thr;
+    // demand loads, one per line: software prefetches beyond the miss buffers are dropped (Zen 4: a 300 KB
+    // burst of prefetcht1 'finished' at 1.8 TB/s and warmed almost nothing); loads stall instead and land
+    uint64_t acc = 0;
+    // (never past p + n: a section is not a multiple of 256 B - the w2 scales of a 16-row block are I/2 =
+    // 1152 B - and the last row of the host store ends at its mapping)
+    // abort checked every 16 KB (well under a microsecond of loads): a job must not wait on a prefetch
+    // (PF3: section-granular checks delayed job starts by ~28 us per layer, more than the prefetch saved)
+    auto stop_now = [&]() {
+      if (tid == 0 && glob[0] != pf_last) pf_abort.store(1, std::memory_order_relaxed);
+      return pf_abort.load(std::memory_order_relaxed) != 0;
+    };
+    auto lines = [&](const uint8_t* p, size_t n) {
+      size_t o = 0;
+      for (; o + 256 <= n; o += 256) {
+        if ((o & 16383) == 0 && stop_now()) return false;
+        acc ^= *(const volatile uint64_t*)(p + o) ^ *(const volatile uint64_t*)(p + o + 64)
+             ^ *(const volatile uint64_t*)(p + o + 128) ^ *(const volatile uint64_t*)(p + o + 192);
+      }
+      for (; o + 8 <= n; o += 64) acc ^= *(const volatile uint64_t*)(p + o);
+      return true;
+    };
+    for (int x = 0; x < pf_nr; x++) {
+      const uint8_t* r = pf_row[x];
+      if (!lines(r + l13 * b13, (size_t)(h13 - l13) * b13) ||
+          !lines(r + off_s13 + l13 * s13b, (size_t)(h13 - l13) * s13b) ||
+          !lines(r + off_c2 + l2 * b2, (size_t)(h2 - l2) * b2) ||
+          !lines(r + off_s2 + l2 * s2b, (size_t)(h2 - l2) * s2b))
+        break;
+    }
+    pf_sink[tid & 63] = acc;
+  }
+  uint64_t pf_sink[64];
+
   void units(int ph, int tid) {
     const int N13 = 2 * I, KB1 = H / 64, KB2 = I / 64, nb13 = N13 / 16, nb2 = H / 16;
     long n = ph == 0 ? (long)T * KB1 : ph == 1 ? (long)xs.size() * nb13
@@ -1041,7 +1389,9 @@ struct Engine {
     // hybrid CPUs) take more and no phase waits for the slowest core. Units write disjoint outputs and each is
     // computed the same way on any thread, so results are bit-identical to the static split
     // (VLLM_MOE_W2_CPU_DYN=0: equal shares per thread, the old behaviour).
-    const bool dyn = dyn_sched;
+    if (slice && ph == 1) n = nb13;
+    if (ph == 4) { pf_units(tid, nb13, nb2); return; }
+    const bool dyn = dyn_sched && !(slice && (ph == 1 || ph == 3));
     const long ch = dyn ? std::max(1L, n / ((long)n_thr * 8)) : 0;
     long lo = dyn ? 0 : n * tid / n_thr, hi = dyn ? 0 : n * (tid + 1) / n_thr;
     for (;;) {
@@ -1059,7 +1409,24 @@ struct Engine {
 #ifdef W2E_VQ
         if (vqtab) { prep_kb_vq(xf, a1[t], kb); continue; }
 #endif
+        if (fp4) { prep_kb_fp4(xf, a1[t], kb); continue; }
         prep_kb(xf, a1[t], kb);
+      } else if (ph == 1 && slice) {
+        int nb = (int)u;
+        for (int x : xs) {
+          int p0 = ex_first[x], n = ex_first[x + 1] - p0;
+          const ActQ* a[TMAX * 8];
+          float* o[TMAX * 8];
+          for (int i = 0; i < n; i++) {
+            a[i] = &a1[tok[p0 + i]];
+            o[i] = h + (size_t)(p0 + i) * N13 + nb * 16;
+          }
+#ifdef W2E_VQ
+          if (vqtab) { gemv_tokens_vq(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n, vqtab, vqcs); continue; }
+#endif
+          if (fp4) { gemv_tokens_fp4(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n); continue; }
+          gemv_tokens(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n);
+        }
       } else if (ph == 1) {
         int x = xs[u / nb13], nb = (int)(u % nb13);
         int p0 = ex_first[x], n = ex_first[x + 1] - p0;
@@ -1075,6 +1442,7 @@ struct Engine {
           continue;
         }
 #endif
+        if (fp4) { gemv_tokens_fp4(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n); continue; }
         gemv_tokens(ex_row[x], ex_row[x] + off_s13, H, nb, a, o, n);
       } else if (ph == 2) {
         int p = ps[u / KB2], kb = (int)(u % KB2);
@@ -1082,7 +1450,7 @@ struct Engine {
 #ifdef W2E_VQ
         if (vqtab) { act_kb(hp + kb * 64, hp + I + kb * 64, limit, a2[p], kb, true); continue; }
 #endif
-        act_kb(hp + kb * 64, hp + I + kb * 64, limit, a2[p], kb);
+        act_kb(hp + kb * 64, hp + I + kb * 64, limit, a2[p], kb, false, fp4);
       } else {
         int nb = (int)u;
         float yy[TMAX][16];
@@ -1097,7 +1465,8 @@ struct Engine {
                            vqcs);
           else
 #endif
-          gemv_tokens(ex_row[x] + off_c2, ex_row[x] + off_s2, I, nb, a, o, n);
+          if (fp4) gemv_tokens_fp4(ex_row[x] + off_c2, ex_row[x] + off_s2, I, nb, a, o, n);
+          else gemv_tokens(ex_row[x] + off_c2, ex_row[x] + off_s2, I, nb, a, o, n);
           for (int i = 0; i < n; i++) {
             float* d = jy + (size_t)tok[p0 + i] * H + nb * 16;
             for (int r = 0; r < 16; r++) d[r] += pw[p0 + i] * yy[i][r];
@@ -1254,6 +1623,7 @@ struct Engine {
 
   void job(int key, int seq) {
     auto t0 = std::chrono::steady_clock::now();
+    if (phdr) pserved[key] = phdr[(size_t)key * HDR];
     volatile int32_t* hd = hdr + (size_t)key * HDR;
     T = hd[2];
     if (T > TMAX) T = TMAX;
@@ -1290,7 +1660,7 @@ struct Engine {
     const size_t soff[5] = {0, off_s13, off_c2, off_s2, slot_bytes};
     std::vector<int> hot, cold;
     for (int x = 0, c = 0; x < n_ex; x++) {
-      int r = rm ? rm[ex_id[x]] : ex_id[x];
+      int r = rm ? rm[ex_id[x]] : ex_id[x] / row_div;
       if (r >= 0) {
         ex_row[x] = host[key] + (size_t)r * slot_bytes;
         hot.push_back(x);
@@ -1299,6 +1669,14 @@ struct Engine {
         cold.push_back(x);
       }
       ex_first[x + 1] = ex_first[x] + cnt[x];
+    }
+    if (slice) {
+      n_jx += n_ex;
+      if (pfd_key == key)
+        for (int x = 0; x < n_ex; x++)
+          for (int j = 0; j < pfd_n; j++)
+            if (pfd_e[j] == ex_id[x]) { n_pfhit++; break; }
+      pfd_key = -1;
     }
     int ncp = 0;                                  // pairs on cold rows
     for (int x : cold) ncp += cnt[x];
@@ -1399,6 +1777,70 @@ struct Engine {
     hd[1] = seq;
   }
 
+  void prefetch(int64_t last) {
+    int key, n, es[64];
+    {
+      std::lock_guard<std::mutex> lk(pf_mu2);
+      pf_seen = pf_req.load(std::memory_order_relaxed);
+      key = pf_key; n = pf_n;
+      for (int i = 0; i < n; i++) es[i] = pf_e[i];
+    }
+    prefetch_ids(key, es, n, last);
+  }
+
+  // -> true when a pending hint was handled (prefetched to the end, or nothing to fetch)
+  bool poll_hints(int64_t last) {
+    if (!phdr) return false;
+    int best = -1;
+    int32_t bs = 0;
+    for (int k = 0; k < n_keys; k++) {
+      int32_t s = phdr[(size_t)k * HDR];
+      if (s == pserved[k]) continue;
+      if (best < 0 || s - bs > 0) { best = k; bs = s; }
+    }
+    if (best < 0) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    int n = std::min((int)phdr[(size_t)best * HDR + 2], std::min(pstride, 64)), es[64];
+    // only the head of each position's prediction (rank i % 8 < pf_top): the non-resident experts are the
+    // rarely routed ones, and the ranking's tail lands there mostly by mistake (PF2: 7% of prefetched
+    // experts used at top-8)
+    for (int i = 0; i < n; i++) {
+      int e = pids[(size_t)best * pstride + i];
+      es[i] = (i & 7) < pf_top ? e : -1;
+    }
+    if (pf_dry || !prefetch_ids(best, es, n, last)) pserved[best] = bs;
+    return true;
+  }
+
+  // -> true when aborted by a job
+  bool prefetch_ids(int key, const int* es, int n, int64_t last) {
+    if (key < 0 || key >= n_keys || host[key] == nullptr) return false;
+    const int32_t* rm = rowmap.empty() ? nullptr : rowmap[key];
+    pf_nr = 0;
+    for (int i = 0; i < n && pf_nr < 64; i++) {
+      int e = es[i];
+      if (e < 0 || e >= n_experts || e % row_div != pf_rank) continue;
+      bool dup = false;
+      for (int j = 0; j < i; j++) dup |= es[j] == e;
+      if (dup) continue;
+      int r = rm ? rm[e] : e / row_div;
+      if (r >= 0) { pfd_e[pf_nr] = e; pf_row[pf_nr++] = host[key] + (size_t)r * slot_bytes; }
+    }
+    if (!pf_nr) return false;
+    pf_last = last;
+    pf_abort.store(0, std::memory_order_relaxed);
+    auto q0 = std::chrono::steady_clock::now();
+    run_phase(4);
+    pf_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - q0).count();
+    n_pfj++;
+    n_pfx += pf_nr;
+    bool ab = pf_abort.load(std::memory_order_relaxed);
+    if (ab) n_pfa++;
+    pfd_key = ab ? -1 : key;
+    pfd_n = pf_nr;
+    return ab;
+  }
+
   void master_loop() {
     pin_to(cpus[0]);
     if (gpu) g_setctx(g_ctx);
@@ -1407,6 +1849,15 @@ struct Engine {
     while (!stop.load(std::memory_order_relaxed)) {
       int64_t v = glob[0];
       if (v == last) {
+        if (slice && pf_req.load(std::memory_order_acquire) != pf_seen) {
+          prefetch(last);
+          idle.reset();
+          continue;
+        }
+        if (slice && poll_hints(last)) {
+          idle.reset();
+          continue;
+        }
         idle.wait(2000000);
         continue;
       }
@@ -1527,6 +1978,80 @@ const char* w2e_isa() { return W2E_ISA; }
 
 // vector codes: tab = u8 [P][8], int8 (w / cs) ^ 0x80. Before the first job.
 // 0 = ok, -1 = this build has no VQ kernels, -2 = shape unsupported
+// FP4 rows: every expert row is an FP4-tier slot (sections c13 | s13 | c2 | s2 of pack_fp4_fragment_major
+// nibbles and pack_scales bytes; c13 = 2I*H/2, c2 = H*I/2). Call before the first job.
+// compact rows of a tensor-parallel rank (moe_w2_ep, e % W == rank): expert e at row e / W
+int w2e_row_div(void* p, int w) {
+  if (w < 1) return -1;
+  ((Engine*)p)->row_div = w;
+  return 0;
+}
+
+// CPU cache prefetch on (static row-slice split for phases 1 and 3); rank = this engine's EP rank (row_div = W)
+// hdr/ids: router-lookahead hint blocks (nullptr: requests via w2e_prefetch only). Before the first job.
+int w2e_pf(void* p, int rank, void* hdr, void* ids, int stride) {
+  Engine* e = (Engine*)p;
+  e->pf_rank = rank;
+  if (hdr) {
+    e->pstride = stride;
+    e->pserved.assign(e->n_keys, 0);
+    for (int k = 0; k < e->n_keys; k++) e->pserved[k] = ((const int32_t*)hdr)[(size_t)k * HDR];
+    e->pids = (const volatile int32_t*)ids;
+    e->phdr = (const volatile int32_t*)hdr;
+  }
+  if (const char* v = getenv("VLLM_MOE_W2_CPU_PF_DRY")) e->pf_dry = atoi(v) != 0;
+  if (const char* v = getenv("VLLM_MOE_W2_CPU_PF_TOP")) e->pf_top = std::max(1, std::min(8, atoi(v)));
+  e->slice = true;
+  return 0;
+}
+
+// request a prefetch of experts ids[0..n) of layer `key` (latest request wins; dropped while a job runs)
+int w2e_prefetch(void* p, int key, const int* ids, int n) {
+  Engine* e = (Engine*)p;
+  if (!e->slice || n < 0 || n > 64) return -1;
+  {
+    std::lock_guard<std::mutex> lk(e->pf_mu2);
+    e->pf_key = key; e->pf_n = n;
+    for (int i = 0; i < n; i++) e->pf_e[i] = ids[i];
+  }
+  e->pf_req.fetch_add(1, std::memory_order_release);
+  return 0;
+}
+
+void w2e_pf_stats(void* p, uint64_t* out) {
+  Engine* e = (Engine*)p;
+  out[0] = e->n_pfj; out[1] = e->n_pfx; out[2] = e->n_pfa; out[3] = e->pf_ns; out[4] = e->n_pfhit; out[5] = e->n_jx;
+}
+
+int w2e_fp4(void* p) {
+  Engine* e = (Engine*)p;
+  if (e->vqtab) return -1;
+  e->fp4 = true;
+  return 0;
+}
+
+// test hook: y[t][N] = W x_t for FP4 rows (plane = fragment-major nibbles, sc = scale plane), one thread
+int w2e_gemv_fp4(const uint8_t* plane, const uint8_t* sc, int N, int K, const float* x, int nt, float* y) {
+  if (nt < 1 || nt > TMAX || N % 16 || K % 64) return -2;
+  std::vector<ActQ> a(nt);
+  std::vector<std::vector<float>> o(nt, std::vector<float>(16));
+  const ActQ* ap[TMAX];
+  float* op[TMAX];
+  for (int t = 0; t < nt; t++) {
+    a[t].reserve(K);
+    for (int kb = 0; kb < K / 64; kb++) prep_kb_fp4(x + (size_t)t * K + kb * 64, a[t], kb);
+    ap[t] = &a[t];
+    op[t] = o[t].data();
+  }
+  for (int nb = 0; nb < N / 16; nb++) {
+    gemv_tokens_fp4(plane, sc, K, nb, ap, op, nt);
+    for (int t = 0; t < nt; t++)
+      for (int r = 0; r < 16; r++) y[(size_t)t * N + nb * 16 + r] = o[t][r];
+  }
+  for (auto& q : a) { free(q.aq); free(q.ac); free(q.asv); }
+  return 0;
+}
+
 int w2e_vq(void* p, const uint8_t* tab, int P, float cs) {
 #ifdef W2E_VQ
   Engine* e = (Engine*)p;

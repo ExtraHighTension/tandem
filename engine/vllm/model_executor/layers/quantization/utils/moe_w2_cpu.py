@@ -57,7 +57,23 @@ _PCIE = int(os.getenv("VLLM_MOE_W2_CPU_PCIE", "0"))
 # with distinct experts, so batched steps shift work to the link. 0.10 was
 # best at concurrency 1..8 on Genoa (0 experts at c1, ~2 per layer at c8).
 _FRAC = float(os.getenv("VLLM_MOE_W2_CPU_PCIE_FRAC", "0.10"))
-_SPLIT = _PCIE > 0 or _FRAC > 0
+# full FP4 (VLLM_MOE_W2_FP4_FULL): every miss on the CPU, in FP4 from the FP4
+# tier's host rows (the split machinery flags them, with no link share)
+_FULL = os.getenv("VLLM_MOE_W2_FP4_FULL", "") != ""
+_SPLIT = _PCIE > 0 or _FRAC > 0 or _FULL
+# CPU cache prefetch (full FP4), VLLM_MOE_W2_CPU_PF (default 0 = off):
+#   "slice": static row-slice split in the CPU engine (thread t owns the same
+#            row blocks of every expert); bit-identical, epyc TP2 +2-3%.
+#   "1":     slice + router-lookahead prefetch: layer L+1's predicted experts
+#            minus the GPU-resident ones (VLLM_MOE_W2_CPU_PF_TOP ranks, fused
+#            predictor kernels) are loaded into the pool's L2 between jobs.
+#            The predictor runs on a graph side branch (PF_SIDE, default 1).
+#            PF6 top4: GPU wait 51 -> 19 us/layer, 88.2 tok/s vs slice 84.0
+#            (inline predictor PF4: 84.2), KL 0.0095 unchanged.
+# Bench (epyc, 60 threads, 17.9 MiB experts): 2/3-expert jobs 160/216 ->
+# 61/77 us when predicted right.
+_PF_MODE = os.getenv("VLLM_MOE_W2_CPU_PF", "0") if _FULL else "0"
+_PF = _PF_MODE in ("1", "slice")
 
 
 @triton.jit
@@ -191,13 +207,21 @@ def _add_if_kernel(out_ptr, hy_addr, hdr_addr, H, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _hint_kernel(pred_ptr, n, hids_addr, hhdr_addr, hseq_ptr, BLOCK: tl.constexpr):
+def _hint_kernel(pred_ptr, n, hids_addr, hhdr_addr, hseq_ptr, res_ptr,
+                 BLOCK: tl.constexpr, RES: tl.constexpr):
     """Single program: post a router-lookahead prediction (n expert ids) to
     the layer's hint block, then bump its seq. Hints only: a torn read on
-    the host costs a wasted or missed readahead, never a wrong result."""
+    the host costs a wasted or missed readahead, never a wrong result.
+    RES: res_ptr is the layer's FP4-pool slot row; GPU-resident experts are
+    posted as -1 (only the expected CPU misses are prefetched)."""
     i = tl.arange(0, BLOCK)
     hi = hids_addr.to(tl.pointer_type(tl.int32))
-    tl.store(hi + i, tl.load(pred_ptr + i, mask=i < n, other=-1), mask=i < n)
+    e = tl.load(pred_ptr + i, mask=i < n, other=-1)
+    if RES:
+        r = tl.load(res_ptr + tl.maximum(e, 0), mask=(i < n) & (e >= 0),
+                    other=-1)
+        e = tl.where(r >= 0, -1, e)
+    tl.store(hi + i, e, mask=i < n)
     tl.debug_barrier()
     s = tl.load(hseq_ptr) + 1
     tl.store(hseq_ptr, s)
@@ -206,6 +230,131 @@ def _hint_kernel(pred_ptr, n, hids_addr, hhdr_addr, hseq_ptr, BLOCK: tl.constexp
     s = tl.inline_asm_elementwise("fence.sc.sys;\n\tmov.b32 $0, $1;", "=r,r",
                                   [s], dtype=tl.int32, is_pure=False, pack=1)
     tl.store(hd, s)
+
+
+@triton.jit
+def _lk_scores(x_ptr, w_ptr, b_ptr, out_ptr, T, H, E, sx, sw,
+               SCORE: tl.constexpr, HAS_B: tl.constexpr, BT: tl.constexpr,
+               BN: tl.constexpr, BK: tl.constexpr):
+    """Router lookahead, part 1: scores [T, E] f32 of router w [E, H] for
+    x [T, H] (SCORE 0 sigmoid, 1 sqrtsoftplus) + bias, BN experts a program."""
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    t = tl.arange(0, BT)
+    acc = tl.zeros((BT, BN), dtype=tl.float32)
+    for k0 in range(0, H, BK):
+        k = k0 + tl.arange(0, BK)
+        xv = tl.load(x_ptr + t[:, None] * sx + k[None, :],
+                     mask=(t[:, None] < T) & (k[None, :] < H),
+                     other=0.0).to(tl.float32)
+        wv = tl.load(w_ptr + n[:, None] * sw + k[None, :],
+                     mask=(n[:, None] < E) & (k[None, :] < H),
+                     other=0.0).to(tl.float32)
+        acc += tl.sum(xv[:, None, :] * wv[None, :, :], axis=2)
+    if SCORE == 1:
+        sp = tl.maximum(acc, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(acc)))
+        sc = tl.sqrt(sp)
+    else:
+        sc = 1.0 / (1.0 + tl.exp(-acc))
+    if HAS_B:
+        sc += tl.load(b_ptr + n, mask=n < E, other=0.0)[None, :]
+    tl.store(out_ptr + t[:, None] * E + n[None, :], sc,
+             mask=(t[:, None] < T) & (n[None, :] < E))
+
+
+@triton.jit
+def _lk_post(sc_ptr, T, E, res_ptr, hids_addr, hhdr_addr, hseq_ptr,
+             K: tl.constexpr, BE: tl.constexpr, RES: tl.constexpr):
+    """Part 2 (one program): top-K of each row (ties -> lowest index, like
+    the torch path closely enough for a hint), GPU-resident experts posted
+    as -1, ids [T, K] to the hint block, then the seq bump (as _hint_kernel)."""
+    hi = hids_addr.to(tl.pointer_type(tl.int32))
+    e = tl.arange(0, BE)
+    for t in range(0, T):
+        v = tl.load(sc_ptr + t * E + e, mask=e < E, other=float("-inf"))
+        for j in tl.static_range(K):
+            m = tl.max(v, axis=0)
+            idx = tl.min(tl.where(v == m, e, BE), axis=0)
+            out = idx
+            if RES:
+                r = tl.load(res_ptr + idx)
+                out = tl.where(r >= 0, -1, idx)
+            tl.store(hi + t * K + j, out)
+            v = tl.where(e == idx, float("-inf"), v)
+    tl.debug_barrier()
+    s = tl.load(hseq_ptr) + 1
+    tl.store(hseq_ptr, s)
+    hd = hhdr_addr.to(tl.pointer_type(tl.int32))
+    tl.store(hd + 2, T * K)
+    s = tl.inline_asm_elementwise("fence.sc.sys;\n\tmov.b32 $0, $1;", "=r,r",
+                                  [s], dtype=tl.int32, is_pure=False, pack=1)
+    tl.store(hd, s)
+
+
+_LK_FUSED = os.getenv("VLLM_MOE_W2_CPU_PF_FUSED", "1") == "1"
+# the predictor runs on a side stream (a parallel branch of the decode graph),
+# forked when layer L posts its hint and joined before layer L's MoE forward
+# returns (hint_join), so it overlaps the layer's expert work instead of
+# adding ~0.5 ms/step to the critical path (PF4 dry)
+_LK_SIDE = os.getenv("VLLM_MOE_W2_CPU_PF_SIDE", "1") == "1"
+_lk_buf = None
+_lk_side = None
+_lk_pend = False
+
+
+def hint_predict(layer_key: int, x: torch.Tensor, w: torch.Tensor, b,
+                 scoring: str, k: int) -> bool:
+    """In-graph (decode), cache-prefetch mode: router lookahead for layer_key
+    fused into two kernels (scores; top-k + residency filter + post) instead
+    of the ~9 small torch kernels of moe_w2_looka._predict (PF3: those cost
+    ~8% of decode at 84 tok/s). False -> the caller uses the torch path."""
+    global _lk_buf
+    i = _S.key_idx.get(layer_key)
+    if (not _LK_FUSED or not _PF or not on() or _S.hhdr is None or i is None
+            or scoring not in ("sigmoid", "sqrtsoftplus") or k != 8):
+        return False
+    T, H = x.shape
+    E = w.shape[0]
+    if T > 8 or T * k > _HINT_MAX or x.stride(1) != 1 or w.stride(1) != 1:
+        return False
+    if _lk_buf is None or _lk_buf.shape[1] != E or _lk_buf.device != x.device:
+        _lk_buf = torch.empty((8, E), dtype=torch.float32, device=x.device)
+    from vllm.model_executor.layers.quantization.utils import moe_w2_delta
+    t = moe_w2_delta._TIER
+    res = t.slot_table[layer_key] if t is not None else None
+    global _lk_side, _lk_pend
+    if _LK_SIDE:
+        if _lk_side is None:
+            _lk_side = torch.cuda.Stream(device=x.device)
+        _lk_side.wait_stream(torch.cuda.current_stream(x.device))
+        with torch.cuda.stream(_lk_side):
+            _lk_launch(x, w, b, T, H, E, res, i, scoring, k)
+        _lk_pend = True
+    else:
+        _lk_launch(x, w, b, T, H, E, res, i, scoring, k)
+    return True
+
+
+def hint_join() -> None:
+    """End of a MoE layer's decode forward: join the side-stream predictor
+    forked in this layer (no-op otherwise)."""
+    global _lk_pend
+    if _lk_pend:
+        torch.cuda.current_stream().wait_stream(_lk_side)
+        _lk_pend = False
+
+
+def _lk_launch(x, w, b, T, H, E, res, i, scoring, k) -> None:
+    # one expert per program, a [T, 512] x tile (T-sized: an 8-row tile with
+    # 8 experts a program ran 71 us; this 5.6 us + 2.4 us post vs ~23 us torch)
+    _lk_scores[(E,)](
+        x, w, b if b is not None else _lk_buf, _lk_buf, T, H, E,
+        x.stride(0), w.stride(0), SCORE=1 if scoring == "sqrtsoftplus" else 0,
+        HAS_B=b is not None, BT=triton.next_power_of_2(T), BN=1, BK=512,
+        num_warps=1)
+    _lk_post[(1,)](_lk_buf, T, E, res if res is not None else _S.hseq,
+                   _S.hids[i].data_ptr(), _S.hhdr[i].data_ptr(), _S.hseq,
+                   K=k, BE=triton.next_power_of_2(E), RES=res is not None,
+                   num_warps=1)
 
 
 @triton.jit
@@ -231,6 +380,14 @@ def _wait_kernel(seq_ptr, hdr_addr, err_ptr, wait_ptr, SPIN: tl.constexpr):
     tl.atomic_add(wait_ptr, _gtime(a) - t0)
     tl.atomic_add(wait_ptr + 1, 1)
 
+
+_ZC_BLOCK = int(os.getenv("VLLM_MOE_W2_CPU_ADD_BLOCK", "32"))
+# The helper GPU's result add keeps the old 1024 block: with 32 the helper
+# path was slower (RG8, rome 4090 main + 6000 Ada helper: 29.1 vs 31.0 tok/s,
+# helper wait 28 vs 23 us/layer). RG10 (2 reps): CPU 32 + helper 1024
+# 30.1/30.9, both 1024 30.1/30.1, both 32 28.2/28.8; one A6000 CPU add
+# 32 26.0 vs 1024 25.3.
+_HELPER_ADD_BLOCK = int(os.getenv("VLLM_MOE_W2_HELPER_ADD_BLOCK", "1024"))
 
 @triton.jit
 def _add_kernel(out_ptr, hy_addr, H, BLOCK: tl.constexpr):
@@ -294,7 +451,26 @@ def _core_cpus() -> list[int]:
     return out
 
 
+def _pool_cpus() -> list[int] | None:
+    """VLLM_MOE_W2_CPU_CORES="2-15" (or "2,3,9-15"): explicit logical CPUs
+    for the CPU-expert pools of all ranks (each rank takes its own block,
+    rank 0 the top), pinned even outside this process's affinity mask, so
+    vLLM's own threads can be confined elsewhere with taskset. None = off."""
+    spec = os.getenv("VLLM_MOE_W2_CPU_CORES", "").strip()
+    if not spec:
+        return None
+    out = []
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
 def _physical_cores() -> int:
+    pc = _pool_cpus()
+    if pc is not None:
+        # the explicit pool list leaves vLLM its own cores: no reserve
+        return max(1, len(pc) + max(1, min(4, len(pc) // 16)))
     return max(1, len(_core_cpus()))
 
 
@@ -336,6 +512,14 @@ def _build():
                              ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.w2e_hint.restype = ctypes.c_int
     lib.w2e_hint.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 2
+    lib.w2e_fp4.restype = ctypes.c_int
+    lib.w2e_fp4.argtypes = [ctypes.c_void_p]
+    lib.w2e_row_div.restype = ctypes.c_int
+    lib.w2e_row_div.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.w2e_pf.restype = ctypes.c_int
+    lib.w2e_pf.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                           ctypes.c_void_p, ctypes.c_int]
+    lib.w2e_pf_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.w2e_vq.restype = ctypes.c_int
     lib.w2e_vq.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                            ctypes.c_float]
@@ -374,6 +558,16 @@ def arm(btier) -> None:
         lim = st.get("swiglu_limit")
         host = []
         files = getattr(btier._store, "cpu_layout", None)
+        src = btier
+        offs = (st["off_s13"], st["off_c2"], st["off_s2"])
+        if _FULL:
+            from vllm.model_executor.layers.quantization.utils import (
+                moe_w2_delta)
+            src = moe_w2_delta._TIER
+            if src is None or "off4_s13" not in st:
+                raise RuntimeError("VLLM_MOE_W2_FP4_FULL: no FP4 tier")
+            offs = (st["off4_s13"], st["off4_c2"], st["off4_s2"])
+            files = None
         # With planes files (RAM_GB) the DIRECT share reads only PINNED rows:
         # the split kernel offers the link pinned misses only (rmap >= 0);
         # cold experts always go to the CPU (it reads them from the files).
@@ -384,6 +578,8 @@ def arm(btier) -> None:
                 p, rmap, fds = files(k)
                 cold[k] = (rmap, fds)
                 rmaps.append(torch.from_numpy(rmap.astype("int32")))
+            elif _FULL:
+                p = src.host_rows_ptr(k)
             else:
                 p = btier.direct_host_ptr(k)
             if not p:
@@ -417,18 +613,21 @@ def arm(btier) -> None:
         from vllm.model_executor.layers.quantization.utils import moe_w2_ep
         thr = int(os.getenv("VLLM_MOE_W2_CPU_THREADS",
                             str(max(1, (pc - max(1, min(4, pc // 16)))
-                                    // moe_w2_ep.ids()[0]))))
+                                    // moe_w2_ep.tp_ids()[0]))))
         _S.lib = _build()
         hp = (ctypes.c_uint64 * n)(*host)
         # VLLM_MOE_W2_CPU_PIN=1: one engine thread per physical core, from
         # the top. Off by default: on p32 it cost 13% at concurrency 1
         # (80 -> 70 tok/s) and gained 5% at 8 (vLLM's own threads compete)
         # Under TP every rank takes its own block of cores (rank 0 the top)
-        cores = _core_cpus()
-        w, r = moe_w2_ep.ids()
+        pool = _pool_cpus()
+        cores = pool if pool is not None else _core_cpus()
+        # (TP rank, also with the experts sliced instead of owned)
+        w, r = moe_w2_ep.tp_ids()
         hi = len(cores) - r * thr
-        pin = (cores[hi - thr:hi] if os.getenv("VLLM_MOE_W2_CPU_PIN", "0")
-               == "1" and hi - thr >= 0 else [-1] * thr)
+        pin = (cores[hi - thr:hi] if (pool is not None or os.getenv(
+                   "VLLM_MOE_W2_CPU_PIN", "0") == "1") and hi - thr >= 0
+               else [-1] * thr)
         cp = (ctypes.c_int * thr)(*pin)
         from vllm.model_executor.layers.quantization.utils import moe_w2_helper
         vq = moe_w2_cubit.vq_enabled()
@@ -451,9 +650,11 @@ def arm(btier) -> None:
                 raise RuntimeError("helper GPU engine: libcuda symbols missing")
             _S.armed = True
             return
+        _S.neg = torch.full((int(st["E"]),), -1, dtype=torch.int32,
+                            device=btier.dev)
         _S.eng = _S.lib.w2e_create(
-            n, hp, int(btier.slot_bytes), st["off_s13"], st["off_c2"],
-            st["off_s2"], H, I, _KCAP, int(st["E"]),
+            n, hp, int(src.slot_bytes), offs[0], offs[1], offs[2],
+            H, I, _KCAP, int(st["E"]),
             float(lim) if lim is not None else float("inf"), thr,
             _S.hdr.data_ptr(), _S.glob.data_ptr(), _S.ids.data_ptr(),
             _S.w.data_ptr(), _S.msk.data_ptr(), _S.x.data_ptr(),
@@ -478,7 +679,28 @@ def arm(btier) -> None:
                 if _S.lib.w2e_hint(_S.eng, _S.hhdr.data_ptr(),
                                    _S.hids.data_ptr(), _HINT_MAX, n_io):
                     raise RuntimeError("w2e_hint failed")
-        if vq:
+        if _FULL:
+            if _S.lib.w2e_fp4(_S.eng):
+                raise RuntimeError("w2e_fp4 refused")
+            if moe_w2_ep.active() and _S.lib.w2e_row_div(_S.eng, moe_w2_ep.ids()[0]):
+                raise RuntimeError("w2e_row_div refused")
+            if _PF_MODE == "slice":
+                if _S.lib.w2e_pf(_S.eng, 0, None, None, 0):
+                    raise RuntimeError("w2e_pf refused")
+                logger.info("moe_w2 CPU: static row-slice split (no prefetch)")
+            elif _PF:
+                _S.hhdr = torch.zeros((n, _HDR), dtype=torch.int32,
+                                      pin_memory=True)
+                _S.hids = torch.full((n, _HINT_MAX), -1, dtype=torch.int32,
+                                     pin_memory=True)
+                _S.hseq = torch.zeros(1, dtype=torch.int32, device=btier.dev)
+                rank = moe_w2_ep.ids()[1] if moe_w2_ep.active() else 0
+                if _S.lib.w2e_pf(_S.eng, rank, _S.hhdr.data_ptr(),
+                                 _S.hids.data_ptr(), _HINT_MAX):
+                    raise RuntimeError("w2e_pf refused")
+                logger.info("moe_w2 CPU: cache prefetch on (router "
+                            "lookahead, rank %d)", rank)
+        elif vq:
             tab, cs = _vq_table()
             _S.vq_tab = tab
             rc = _S.lib.w2e_vq(_S.eng, tab.ctypes.data, tab.shape[0], cs)
@@ -500,7 +722,8 @@ def arm(btier) -> None:
                     "H=%d I=%d, swiglu limit %s, PCIe share: up to %d "
                     "missed experts per layer (frac %.3f of missed routes), "
                     "pinned to CPUs %s", _S.lib.w2e_isa().decode(),
-                    ", vector codes" if vq else "", n, thr,
+                    ", FP4 rows" if _FULL else ", vector codes" if vq else "",
+                    n, thr,
                     H, I, lim, _PCIE, _FRAC,
                     f"{pin[0]}..{pin[-1]}" if pin[0] >= 0 else "none")
         from vllm.model_executor.layers.quantization.utils import tandem_stats
@@ -605,7 +828,7 @@ def request(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
         return False
     top_k = topk_ids.shape[1]
     H = x.shape[1]
-    slot_row = btier.slot_table[layer_key]
+    slot_row = _S.neg if _FULL else btier.slot_table[layer_key]
     frow = ftier.slot_table[layer_key] if ftier is not None else slot_row
     if _S.g_eng and not _S.g_split:
         # split mode took this call's snapshot in helper_own (the remap and
@@ -617,7 +840,7 @@ def request(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
         slot_row, frow, _S.cpu_rows[i], _S.x[i].data_ptr(),
         _S.ids[i].data_ptr(), _S.w[i].data_ptr(), _S.msk[i].data_ptr(), H, T,
         top_k, _S.E, _PCIE if _PCIE > 0 else 1 << 20,
-        int(_FRAC * 65536) if _FRAC > 0 else 1 << 20,
+        0 if _FULL else int(_FRAC * 65536) if _FRAC > 0 else 1 << 20,
         _S.rmap[i] if _S.rmap is not None else slot_row,
         _S.g_snap[i] if _S.g_eng else slot_row,
         _S.g_msk[i].data_ptr() if _S.g_eng else 0,
@@ -649,9 +872,17 @@ def hint(layer_key: int, pred: torch.Tensor) -> None:
     n = pred.numel()
     if n > _HINT_MAX:
         return
+    res = None
+    if _PF:
+        from vllm.model_executor.layers.quantization.utils import moe_w2_delta
+        t = moe_w2_delta._TIER
+        if t is not None:
+            res = t.slot_table[layer_key]
     _hint_kernel[(1,)](pred.contiguous(), n, _S.hids[i].data_ptr(),
                        _S.hhdr[i].data_ptr(), _S.hseq,
-                       BLOCK=triton.next_power_of_2(_HINT_MAX), num_warps=1)
+                       res if res is not None else _S.hseq,
+                       BLOCK=triton.next_power_of_2(_HINT_MAX),
+                       RES=res is not None, num_warps=1)
 
 
 def helper_split(layer_key: int, T: int) -> bool:
@@ -692,13 +923,18 @@ def join(layer_key: int, out: torch.Tensor) -> None:
     T, H = out.shape
     _wait_kernel[(1,)](_S.seq, _S.hdr[i].data_ptr(), _S.err, _S.wait,
                        SPIN=_SPIN)
-    _add_kernel[(T, triton.cdiv(H, 1024))](out, _S.y[i].data_ptr(), H,
-                                          BLOCK=1024)
+    # y is read zero-copy from pinned host memory: latency-bound, so many
+    # small programs keep more PCIe reads in flight (4090: T=1 8.3 -> 2.2 us,
+    # T=4 29 -> 4.9 us vs BLOCK=1024; bit-identical)
+    _add_kernel[(T, triton.cdiv(H, _ZC_BLOCK))](
+        out, _S.y[i].data_ptr(), H, BLOCK=_ZC_BLOCK, num_warps=1)
     if _S.g_eng:
         _wait_kernel[(1,)](_S.seq, _S.g_hdr[i].data_ptr(), _S.err, _S.g_wait,
                            SPIN=_SPIN)
-        _add_if_kernel[(T, triton.cdiv(H, 1024))](
-            out, _S.g_y[i].data_ptr(), _S.g_hdr[i].data_ptr(), H, BLOCK=1024)
+        _add_if_kernel[(T, triton.cdiv(H, _HELPER_ADD_BLOCK))](
+            out, _S.g_y[i].data_ptr(), _S.g_hdr[i].data_ptr(), H,
+            BLOCK=_HELPER_ADD_BLOCK,
+            num_warps=1 if _HELPER_ADD_BLOCK <= 256 else 4)
 
 
 def raw_stats() -> list | None:
@@ -728,7 +964,17 @@ def kpi_summary() -> str:
     return (f"; CPU experts: {pairs} pairs in {jobs} layer jobs, "
             f"{ns / max(jobs, 1) / 1e3:.0f} us/job (max {mx / 1e3:.0f}; "
             f"prep/w13/act/w2 {ph}), GPU wait {_wait_us():.0f} us/layer, "
-            f"ack timeouts {int(_S.err.item())}{cold}{_helper_kpi()}")
+            f"ack timeouts {int(_S.err.item())}{cold}{_pf_kpi()}{_helper_kpi()}")
+
+
+def _pf_kpi() -> str:
+    if not _PF or _PF_MODE == "slice":
+        return ""
+    p = (ctypes.c_uint64 * 6)()
+    _S.lib.w2e_pf_stats(_S.eng, p)
+    return (f", cache prefetch {p[0]} runs ({p[1] / max(p[0], 1):.1f} experts,"
+            f" {p[3] / max(p[0], 1) / 1e3:.0f} us, aborted {p[2]}), job experts"
+            f" prefetched {p[4]}/{p[5]} = {100 * p[4] / max(p[5], 1):.0f}%")
 
 
 def _helper_kpi() -> str:

@@ -6,10 +6,23 @@
 # host rows (DIRECT) and computed by the CPU (Tandem), exact (no skipped experts).
 #
 #   MODEL=<package dir>   (required; the whole HF repo, downloaded)
-#   FP4_TOP=K             static FP4 experts per layer from the hot-set store
-#                         (0 = VQ only; any K <= 64; the FP4 pool size follows)
-#   BASE_GB=N             GPU cache for the VQ base (GiB; the rest of the card
-#                         after KV, FP4 pool and activations)
+#   BASE_GB=N             GPU memory for the experts, per GPU (GiB; the rest of the card after KV and
+#                         activations: 65.5 on a 96 GB card). On 64 GB+ cards, unless FP4_TOP is set, the FP4 hot set takes up to
+#                         half of it (K <= 32 per layer, 0.72 GiB per K split over the GPUs) and the VQ cache the
+#                         rest; the chosen K is logged. 1x PRO 6000 + EPYC 9534 (KS1/KS2): K 0/16/32/48/64 = 88.5/80.9/76.0/72.6/68.9
+#                         tok/s at KL 0.149/0.134/0.121/0.110/0.097 (each +16 K: ~-5% speed, ~-0.012 KL)
+#   FULL_FP4=<dir>        native-quality mode: every expert in FP4, staged from the original checkpoint at <dir>
+#                         (e.g. /models/DeepSeek-V4.1-Flash-1017; ~280 GiB pinned RAM, the VQ planes are not loaded). BASE_GB is
+#                         the FP4 pool (dynamic, warm-started from the package ranking), misses run on the CPU in FP4;
+#                         the VQ base is never read. Defaults to the single-user shape STEP_T=8 CHUNK=4096 (more VRAM
+#                         for the pool). 2x PRO 6000 + EPYC 9534, SPLIT=tp BASE_GB=73: 102-104 tok/s, same-token KL 0.0093
+#   MODEL=<original checkpoint dir> (no Tandem block, e.g. /models/DeepSeek-V4.1-Flash-1017): checkpoint-only full
+#                         FP4 - FULL_FP4 defaults to MODEL, no VQ package at all (null base store). Engram stays FP8
+#                         from the checkpoint (~196 GiB RAM) plus ~280 GiB FP4 expert rows: a 768 GB box. RANK=<tsv>
+#                         (the package's fp4hot/ranking.tsv, a small file) warm-starts the pool and picks the
+#                         tensor-parallel fallback expert; without it the pool starts cold
+#   FP4_TOP=K             fixed FP4 experts per layer (0 = VQ only; any K <= 64); BASE_GB is then the VQ
+#                         cache alone (lower it by 0.72 GiB per K / GPUs)
 #   GPU=0,1               several GPUs (2, 4 or 8): vLLM tensor parallel for attention, Engram and the shared
 #                         experts; each GPU owns whole routed experts (VLLM_MOE_W2_EP). BASE_GB and KV_GB are
 #                         per GPU, RAM_GB is the total (split over the GPUs). ET1: 2x PRO 6000 +18% vs one GPU;
@@ -62,6 +75,8 @@
 #   LINK=auto|p2p|shm     multi-GPU NCCL path: auto (default) probes once per board and caches the pick
 #                         (tools/tp_link_probe.py: all-reduce timed while host->GPU uploads run); shm sets
 #                         NCCL_P2P_DISABLE=1. vLLM's custom all-reduce (decode) keeps P2P either way
+#   ISOLATE=1             (default for full FP4 on several GPUs) several GPUs: vLLM's threads on 2 physical cores (ISOLATE_CORES) + all SMT siblings, the
+#                         CPU-expert pools on the other cores (rome TP2 2x A6000, 16 cores: 23.2 -> 30.3 tok/s)
 #   VENV=<venv>           python env with the Tandem vLLM build
 #   HOST=<addr>           bind address (default: all interfaces; 127.0.0.1 = this machine only)
 #   ALLOW=<cidr,...>      serve only these clients, e.g. ALLOW=10.0.0.0/24,192.168.1.7 (loopback always
@@ -70,9 +85,25 @@
 #                         open /tandem/#key=<key>); combine with ALLOW= beyond this machine
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
-MODEL=${MODEL:?set MODEL=<Tandem package dir>}
-[ -f "$MODEL/config.json" ] && grep -q '"tandem"' "$MODEL/config.json" \
-  || { echo "$MODEL: no Tandem package (config.json has no \"tandem\" block)" >&2; exit 2; }
+MODEL=${MODEL:?set MODEL=<Tandem package dir> or the original checkpoint}
+[ -f "$MODEL/config.json" ] || { echo "$MODEL: no config.json" >&2; exit 2; }
+CKPT_ONLY=
+if ! grep -q '"tandem"' "$MODEL/config.json"; then
+  # the original checkpoint: checkpoint-only full FP4 (no package)
+  grep -q '"expert_dtype": *"fp4"' "$MODEL/config.json" \
+    || { echo "$MODEL: neither a Tandem package nor an FP4-expert checkpoint" >&2; exit 2; }
+  FULL_FP4=${FULL_FP4:-$MODEL}
+  [ "$(realpath "$FULL_FP4")" = "$(realpath "$MODEL")" ] \
+    || { echo "checkpoint MODEL: FULL_FP4 must be the same checkpoint" >&2; exit 2; }
+  CKPT_ONLY=1
+  export VLLM_MOE_W2=1 VLLM_MOE_W2_BASE_NULL=1
+  export VLLM_MOE_W2_POOL_HEAT_DIR=${VLLM_MOE_W2_POOL_HEAT_DIR:-$HOME/.cache/tandem/$(basename "$(realpath "$MODEL")")}
+  if [ -n "${RANK:-}" ]; then
+    [ -f "$RANK" ] || { echo "RANK=$RANK: no such file" >&2; exit 2; }
+    export VLLM_MOE_W2_BASE_RAM_RANK=$RANK
+  fi
+  echo "checkpoint-only full FP4: $MODEL${RANK:+ (ranking $RANK)}" >&2
+fi
 VENV=${VENV:-$HOME/.venvs/tandem}
 export PATH="$VENV/bin:$PATH"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${GPU:-0}
@@ -85,9 +116,7 @@ if [ -n "${HELPER_GPU:-}" ]; then
   export VLLM_MOE_W2_HELPER_GB=$(awk "BEGIN{print ${HELPER_GB:-20} / $HN}") VLLM_MOE_W2_HELPER_SPLIT=${HELPER_SPLIT:-dyn}
 fi
 
-# expert stores: from the package (engine side); FP4 count
-export VLLM_TANDEM_FP4_TOP=${FP4_TOP:-0}
-[ "$VLLM_TANDEM_FP4_TOP" -gt 0 ] && export VLLM_MOE_W2_PREFILL_FP4=1   # prefill reads the FP4 tier too
+# expert stores: from the package (engine side)
 export VLLM_MOE_W2_CUBIT_DIR=${CUBIT_DIR:-${VLLM_MOE_W2_CUBIT_DIR:-$(cd "$(dirname "$0")" && pwd)/cubins}}
 export VLLM_MOE_W2_KS=7168,6144,5120,4096,2304,2048,1152,1024,512
 # several GPUs: tensor parallel, whole experts per GPU; RAM_GB is shared out per GPU process
@@ -95,7 +124,16 @@ NGPU=$(echo "${GPU:-0}" | tr ',' '\n' | grep -c .)
 PAR=()
 if [ "$NGPU" -gt 1 ]; then
   case $NGPU in 2|4|8) ;; *) echo "GPU=${GPU}: use 1, 2, 4 or 8 GPUs" >&2; exit 2 ;; esac
-  export VLLM_MOE_W2_EP=1
+  # SPLIT=ep (default): each GPU owns whole experts; SPLIT=tp (full FP4 only, A/B): each GPU holds half of every
+  # expert, so both do the same work for every token (EP: a token's 6 experts split 4/2, 5/1, ... and the
+  # all-reduce waits for the busier GPU - PFF4: ~1.1 ms/step)
+  case ${SPLIT:-ep} in
+    ep) export VLLM_MOE_W2_EP=1 ;;
+    tp) [ -n "${FULL_FP4:-}" ] || ! grep -q '"tandem"' "$MODEL/config.json" \
+          || { echo "SPLIT=tp: full FP4 only (VQ planes cannot be cut at I/2)" >&2; exit 2; }
+        export VLLM_MOE_W2_EP=0 ;;
+    *) echo "SPLIT=$SPLIT: ep or tp" >&2; exit 2 ;;
+  esac
   PAR=(--tensor-parallel-size "$NGPU")
   # NCCL P2P vs SHM: probe once per board (all-reduce timed next to host->GPU uploads; cached in
   # ~/.cache/tandem/link_probe.json). 2x PRO 6000 (EPYC board): P2P wins alone but loses under uploads, SHM -14% 94k TTFT
@@ -106,16 +144,92 @@ if [ "$NGPU" -gt 1 ]; then
   fi
   [ "$LINK" = shm ] && export NCCL_P2P_DISABLE=1
 fi
+# ISOLATE=1 (several GPUs only): vLLM's own threads on ISOLATE_CORES physical cores (default 2) plus every SMT
+# sibling (taskset), the CPU-expert pools of all GPU processes on the other physical cores
+# (VLLM_MOE_W2_CPU_CORES; each process pins its own block). Unpinned, vLLM's threads preempt the pools' spinning
+# workers and every layer job waits for the paused one: rome 16-core 7F52, TP2 twin A6000 23.2 -> 30.3 tok/s
+# (RG1-RG9). One GPU: no effect (taking cores from vLLM cost 26.7 -> 25.0 there). One socket assumed.
+# full FP4 on several GPUs defaults to ISOLATE=1 with 16 workers per GPU (2x PRO 6000 + EPYC 9534, W1 x3 per cell, PP10:
+# 98.6 unpinned 24 -> 100.0 isolated 16; fewer workers also run cooler under sustained load). ISOLATE=0 to opt out
+if [ -n "${FULL_FP4:-}" ] && [ "$NGPU" -gt 1 ] && [ -z "${ISOLATE:-}" ]; then
+  ISOLATE=1; export VLLM_MOE_W2_CPU_THREADS=${VLLM_MOE_W2_CPU_THREADS:-16}
+fi
+ISO=()
+if [ "${ISOLATE:-0}" = 1 ] && [ "$NGPU" -gt 1 ]; then
+  # lscpu -p: CPU,CORE,SOCKET; a core's first CPU is its primary, the rest are its SMT siblings
+  read -r PRIM SIB < <(lscpu -p=CPU,CORE,SOCKET | grep -v '^#' | sort -t, -k3,3n -k2,2n -k1,1n | awk -F, '
+    { k = $3 "," $2; if (k in seen) sib = sib (sib ? "," : "") $1; else { seen[k] = 1; prim[n++] = $1 } }
+    END { p = ""; for (i = 0; i < n; i++) p = p (p ? "," : "") prim[i]; print p, (sib ? sib : "-") }')
+  IFS=, read -r -a PA <<< "$PRIM"
+  R=${ISOLATE_CORES:-2}
+  if [ "${#PA[@]}" -lt $(( R + 2 * NGPU )) ]; then
+    echo "ISOLATE: ${#PA[@]} physical cores is too few for $NGPU GPU processes; not isolating" >&2
+  else
+    VC=$(IFS=,; echo "${PA[*]:0:R}"); [ "$SIB" != - ] && VC="$VC,$SIB"
+    export VLLM_MOE_W2_CPU_CORES=$(IFS=,; echo "${PA[*]:R}")
+    ISO=(taskset -c "$VC")
+    echo "ISOLATE: vLLM on CPUs $VC, CPU-expert pools on $VLLM_MOE_W2_CPU_CORES" >&2
+  fi
+fi
 [ -n "${RAM_GB:-}" ] && export VLLM_TANDEM_RAM_GB=$(awk "BEGIN{print ${RAM_GB} / ${NGPU}}")
 EG='{"use_thp":true}'
 [ "${ENGRAM:-ram}" = files ] && export VLLM_TANDEM_ENGRAM_FILES=1 && EG='{"cpu_offload":true}'
 
+# FP4 hot set: FP4_TOP unset = BASE_GB is the whole expert budget; the FP4 set gets up to half of it, at most
+# K=32 per layer (KS1/KS2: K is a straight speed/quality dial; 32 = the middle), the VQ cache the rest.
+# The pool is 0.72 GiB per K (1.025 x 40 layers x 17.9 MiB slots), each GPU holding its own experts' share.
+# Not with a helper GPU (untested), a package without the FP4 store, or cards under 64 GB: there the VQ cache is
+# small already and the CPU pairs grow as it shrinks (twin A6000 BASE 28: K=32 -16%), so they keep FP4_TOP=0
+BASE_GB=${BASE_GB:?set BASE_GB=<GiB of GPU memory for the experts>}
+if [ -n "${FULL_FP4:-}" ]; then
+  [ -f "$FULL_FP4/model.safetensors.index.json" ] || { echo "FULL_FP4=$FULL_FP4: no checkpoint index" >&2; exit 2; }
+  [ -n "${HELPER_GPU:-}" ] && { echo "FULL_FP4: no helper GPU" >&2; exit 2; }
+  export VLLM_MOE_W2_FP4_FULL=$FULL_FP4
+  # CPU L2 prefetch of the router-lookahead's predicted CPU experts (side-branch predictor): 2x PRO 6000 + EPYC 9534
+  # 84.0 -> 88.2 tok/s (PF6); VLLM_MOE_W2_CPU_PF=slice or 0 to turn it off
+  export VLLM_MOE_W2_CPU_PF=${VLLM_MOE_W2_CPU_PF:-1} VLLM_MOE_W2_CPU_PF_TOP=${VLLM_MOE_W2_CPU_PF_TOP:-4}
+  # the base is never read in full FP4: no base rows (null store; the package's VQ planes are not pinned: -133 GiB
+  # RAM, PK1 KL/speed unchanged) and a 0.25 GiB base pool. VLLM_MOE_W2_BASE_NULL=0 pins the VQ base as before
+  export VLLM_MOE_W2_BASE_NULL=${VLLM_MOE_W2_BASE_NULL:-1}
+  NB=1; [ "$VLLM_MOE_W2_BASE_NULL" = 1 ] && NB=0.25
+  export VLLM_MOE_W2_DELTA_GB=$(awk "BEGIN{print $BASE_GB - $NB}")
+  FP4_TOP=0 BASE_GB=$NB STEP_T=${STEP_T:-8} CHUNK=${CHUNK:-4096}
+  echo "full FP4: FP4 pool $VLLM_MOE_W2_DELTA_GB GiB per GPU from $FULL_FP4" >&2
+fi
+if [ -z "${FP4_TOP:-}" ]; then
+  FP4_TOP=0
+  K_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU:-0}" 2>/dev/null | head -1 || true)
+  if [ -z "${HELPER_GPU:-}" ] && [ "${K_MIB:-0}" -ge 65536 ] && grep -q '"fp4_hot"' "$MODEL/config.json"; then
+    read -r FP4_TOP BASE_GB < <(awk -v b="$BASE_GB" -v n="$NGPU" 'BEGIN {
+      # the VQ cache must still hold one prefill layer (2 x 384/n experts x 8.83 MiB = 6.6/n GiB; 7.5/n with
+      # margin): a small BASE_GB on a big card (or a ballast-limited one) gets fewer FP4 experts, or none
+      per = 0.72 / n; k = int(b * 0.5 / per); if (k > 32) k = 32
+      while (k > 0 && int((b - k * per) * 2) / 2 < 7.5 / n) k--
+      v = (k > 0) ? int((b - k * per) * 2) / 2 : b; print k, v }')
+    echo "FP4 hot set: K=$FP4_TOP per layer ($(awk "BEGIN{printf \"%.1f\", $FP4_TOP * 0.72 / $NGPU}") GiB per GPU), VQ cache $BASE_GB GiB (FP4_TOP= to choose)" >&2
+  fi
+fi
+export VLLM_TANDEM_FP4_TOP=$FP4_TOP
+[ "$FP4_TOP" -gt 0 ] && export VLLM_MOE_W2_PREFILL_FP4=1   # prefill reads the FP4 tier too
+[ -n "${FULL_FP4:-}" ] && export VLLM_MOE_W2_PREFILL_FP4=ensure  # every prefill pair FP4-resident
+
 # VQ base: host-resident, GPU cache (decayed-frequency pool), DIRECT misses + CPU experts
-export VLLM_MOE_W2_BASE_CACHE_GB=${BASE_GB:?set BASE_GB=<GiB GPU cache for the VQ base>}
+export VLLM_MOE_W2_BASE_CACHE_GB=$BASE_GB
 export VLLM_MOE_W2_BASE_DIRECT=1 VLLM_MOE_W2_CPU=${CPU:-1}
-export VLLM_MOE_W2_BASE_POLICY=freq VLLM_MOE_W2_PROMO_HYST=1.25 VLLM_MOE_W2_DELTA_DECAY_S=30
+export VLLM_MOE_W2_BASE_POLICY=freq VLLM_MOE_W2_PROMO_HYST=${VQ_HYST:-1.25} VLLM_MOE_W2_DELTA_DECAY_S=${VQ_DECAY_S:-30}
 export VLLM_MOE_W2_FORCE_POOL=1 VLLM_MOE_W2_DELTA_PIN=1 VLLM_MOE_W2_DELTA_POLICY=need
 export VLLM_MOE_W2_REPLAY_MODE=strict VLLM_MOE_W2_BASE_MISS_TOL=0
+if [ -n "${FULL_FP4:-}" ]; then
+  # full FP4: the FP4 pool IS the expert cache (no gate), so it must promote on its own. The line above (the VQ2
+  # quality tier's "need") used to override the full-FP4 "freq" here: the pool stayed frozen at its RANK warm start
+  # in decode (SA1 trace: +0/-0 per decode window, ~88% hit). Recency wins in replay (tools/fp4_pool_sim.py).
+  # Decay 5 s, no hysteresis, async fills (engine VLLM_MOE_W2_FP4_ASYNC=1): PP2 2x PRO 6000 SPLIT=tp 102.3 tok/s
+  # (frozen pool ~91; decay 30 s + hysteresis 1.25: 98.2-98.4).
+  export VLLM_MOE_W2_DELTA_POLICY=${FP4_POLICY:-freq} VLLM_MOE_W2_DELTA_DECAY_S=${FP4_DECAY_S:-5} \
+         VLLM_MOE_W2_PROMO_HYST=${FP4_HYST:-0}
+  # FP4_CAP=C: an expert adds at most C to its frequency per manager window (a long prefill cannot flood the pool)
+  [ -n "${FP4_CAP:-}" ] && export VLLM_MOE_W2_FREQ_CAP=$FP4_CAP
+fi
 # BT1-BT4: 32 costs nothing without a drafter on a 96 GB card; on a 32 GB card its workspace does not fit next to
 # the expert cache (pcbox1 5090: warm-up OOM at BASE 10), so cards under 48 GB default to 8 (up to 8 streams)
 GPU_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU:-0}" 2>/dev/null | head -1 || true)
@@ -166,7 +280,7 @@ else
 fi
 TOOL_ARGS=()
 [ "${TOOLS:-1}" = 1 ] && TOOL_ARGS=(--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41)
-exec vllm serve "$MODEL" --served-model-name "${SERVED_NAME:-deepseek-v4-flash}" --trust-remote-code \
+exec "${ISO[@]}" vllm serve "$MODEL" --served-model-name "${SERVED_NAME:-deepseek-v4-flash}" --trust-remote-code \
   --tokenizer-mode deepseek_v41 --limit-mm-per-prompt "{\"image\":${IMAGES:-0}}" --engram-config "$EG" \
   --kv-cache-dtype fp8 --max-model-len "${MAX_LEN:-32768}" \
   --kv-cache-memory-bytes $(( ${KV_GB:-4} * 1073741824 )) --gpu-memory-utilization "${GPU_UTIL:-0.97}" \

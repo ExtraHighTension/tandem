@@ -359,6 +359,50 @@ class PinnedHostStore:
         self._bufs = []
 
 
+class NullHostStore:
+    """Base store with no rows (VLLM_MOE_W2_BASE_NULL=1, full FP4: served
+    from the original checkpoint alone, or over a package whose VQ planes
+    are then never loaded). Layers are
+    registered so the tier's bookkeeping (slot tables, route log, layer
+    membership) works; decode never reads a base row in full FP4 (the slot
+    row is all -1, misses go to the FP4 pool or the CPU in FP4) and prefill
+    makes its experts FP4-resident. Any base fill gets one shared zero row
+    (a zero expert contributes nothing) - the KL check guards that no path
+    relies on base rows in this mode."""
+
+    resident = True
+
+    def __init__(self, slot_bytes: int):
+        self.slot_bytes = slot_bytes
+        self._keys: set = set()
+        self._zero = None
+        self.n_fills = 0
+
+    def __contains__(self, layer_key: int) -> bool:
+        return layer_key in self._keys
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def add_layer(self, layer_key: int, parts=(), owned=None,
+                  n_experts=None) -> None:
+        self._keys.add(layer_key)
+
+    def rows_for(self, pairs, scan: bool = False) -> list[torch.Tensor]:
+        if self._zero is None:
+            self._zero = torch.zeros(self.slot_bytes, dtype=torch.uint8,
+                                     pin_memory=True)
+        self.n_fills += len(pairs)
+        return [self._zero] * len(pairs)
+
+    def release(self) -> None:
+        self._keys = set()
+        self._zero = None
+
+    def stats(self) -> dict:
+        return {"null_fills": self.n_fills}
+
+
 class MmapPackStore:
     """Rows in an on-disk pack file; reads staged through a pinned buffer.
 
@@ -1231,6 +1275,9 @@ def make_store(tag: str, n_layers: int, n_experts: int, slot_bytes: int,
             "IGNORED. Equivalent config: VLLM_MOE_W2_STORE_DIR=<dir> + "
             "VLLM_MOE_W2_BASE_RAM_GB=<pinned GiB> (the arena fraction is "
             "the RAM share; it also persists quantization across boots).")
+    if tag == "base" and os.getenv("VLLM_MOE_W2_BASE_NULL", "0") == "1":
+        logger.info("moe_w2 store[base]: NULL (full FP4: no base rows)")
+        return NullHostStore(slot_bytes)
     if tag == "base" and os.getenv("VLLM_MOE_W2_BASE_FILES", "0") == "1":
         ram_raw = os.getenv("VLLM_MOE_W2_BASE_RAM_GB", "").strip()
         rank = os.getenv("VLLM_MOE_W2_BASE_RAM_RANK", "").strip()

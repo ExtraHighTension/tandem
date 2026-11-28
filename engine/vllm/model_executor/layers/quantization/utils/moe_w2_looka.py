@@ -55,7 +55,9 @@ _PILOT = os.getenv("VLLM_MOE_W2_PILOT", "0") == "1"
 # COLD_HINT (planes-file cold tier + CPU experts): the prediction for layer
 # L+1 goes to the CPU engine, which reads its cold experts ahead
 # (moe_w2_cpu.hint); prediction only, no counters
-_HINT = os.getenv("VLLM_MOE_W2_COLD_HINT", "0") == "1"
+_HINT = (os.getenv("VLLM_MOE_W2_COLD_HINT", "0") == "1"
+         or (os.getenv("VLLM_MOE_W2_FP4_FULL", "") != ""
+             and os.getenv("VLLM_MOE_W2_CPU_PF", "0") == "1"))
 # top-K predictions kept per position: the head of the router ranking is
 # more reliable than the tail (colibri's PILOT_K) — and it bounds both the
 # in-graph topk and the per-tick prefetch fan-out.
@@ -182,7 +184,10 @@ def record(layer_key: int, x: torch.Tensor, topk_ids: torch.Tensor,
         if w is not None and w.shape[0] == _gate_w[layer_key].shape[0]:
             from vllm.model_executor.layers.quantization.utils import (
                 moe_w2_cpu)
-            moe_w2_cpu.hint(layer_key + 1, _predict(x, w, layer_key + 1))
+            if not moe_w2_cpu.hint_predict(layer_key + 1, x, w,
+                                           _gate_b.get(layer_key + 1),
+                                           _scoring, _PILOT_K):
+                moe_w2_cpu.hint(layer_key + 1, _predict(x, w, layer_key + 1))
         return
     k_true = topk_ids.shape[1]
     true = topk_ids[:, :k_true].int()

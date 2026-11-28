@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.2.4
+# Tandem-vLLM 0.3.0
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -10,12 +10,22 @@ Tandem is built on [vLLM](https://github.com/vllm-project/vllm) and on
 [vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet), whose expert-offload engine it ports to vLLM 0.31 (see
 [Built on](#built-on)).
 
-Two package variants are served from the same download:
+Three modes, from the same package download (full FP4 also needs the original checkpoint):
 
-| variant | how | quality vs the original FP4 model |
-|---|---|---|
-| VQ only (default) | `FP4_TOP=0` | same-token KL 0.151, top-1 agreement 0.877 |
-| VQ + FP4 hot set | `FP4_TOP=52`: the 52 most-routed experts per layer stay in original FP4 | KL 0.110, top-1 0.903; GPQA +3.4 points pooled (p = 0.006) |
+| mode | for | how | quality vs the original FP4 model |
+|---|---|---|---|
+| VQ2 | speed (default on cards under 64 GB) | `FP4_TOP=0` | same-token KL 0.150, top-1 agreement 0.877 |
+| VQ2+FP4 | balance (default on 64 GB+ cards) | `FP4_TOP` unset: the launcher keeps up to 32 most-routed experts per layer in original FP4 (`FP4_TOP=K` for any K up to 64) | KL 0.121 at K=32, 0.110 at K=52 (top-1 0.903; GPQA +3.4 points pooled, p = 0.006) |
+| full FP4 | precision (native quality) | `FULL_FP4=<original checkpoint>`, or `MODEL=<original checkpoint>` alone | KL 0.009 |
+
+Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`, because those cards default to
+VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.150).
+
+New in 0.3.0:
+- [full FP4](#full-fp4-native-quality) at native quality (KL 0.009): 103 decode tok/s at one stream on two RTX PRO 6000,
+  also served straight from the original checkpoint;
+- VQ2+FP4 (K=32) is the default on 64 GB+ cards;
+- faster VQ2 decode: one RTX PRO 6000 74 → 90 tok/s at one stream, two 90 → 121.
 
 ## Hardware
 
@@ -25,9 +35,9 @@ built for workstation and server-class machines:
 | | recommended | practical minimum (estimate) | runs, slowly |
 |---|---|---|---|
 | GPU | 96 GB SM120 (RTX PRO 6000 Blackwell) | 48 GB, 2× 24 GB (main + helper GPU), or 2× 16 GB (tensor parallel) | 32 GB (RTX 5090: `BASE_GB=10`, no drafter); one 24 GB card (`BASE_GB=7`) |
-| RAM | 256 GB+ (all experts and Engram pinned; engine RSS 233 GiB) | 128 GB + RAID0 NVMe | 128 GB (`RAM_GB=90 ENGRAM=files`) |
+| RAM | 256 GB+ for one GPU (`FP4_TOP=0`), 384 GB+ for two (all experts and Engram pinned; see [RAM per box](#ram-per-box)) | 128 GB + RAID0 NVMe | 128 GB (`RAM_GB=90 ENGRAM=files`) |
 | CPU | AVX-512, 16+ cores, DDR5 (the CPU experts are memory-bandwidth-bound) | AVX2, 8+ cores | |
-| speed, 1 / 4 / 32 streams | 65 / 182 / 414 tok/s (124 at 1 stream with DSpark) | | 16 / 20 / – tok/s |
+| speed, 1 / 4 / 32 streams (VQ2) | 90 / 178 / 266 tok/s on one GPU, 121 / 282 / 491 on two ([Speed by streams](#speed-by-streams)) | | 16 / 20 / – tok/s |
 
 Also needed: 300 GB of disk for the package (NVMe), Linux x86-64, an NVIDIA driver with the CUDA 13.x toolkit
 (nvcc), Python 3.12 and g++.
@@ -65,17 +75,22 @@ Two ways to use a second card:
 
 `HELPER_GB` is the helper's expert cache: about 20 on a 24 GB card, 40 on a 48 GB card.
 
-GSM8K-50, one stream (decode tok/s):
+**Mode: VQ2** on every row (cards under 64 GB default to it; the RTX PRO 6000 row sets `FP4_TOP=0`). One stream,
+decode tok/s:
 
 | GPUs | CPU | one GPU | tensor parallel | helper GPU |
 |---|---|---|---|---|
-| 2× RTX PRO 6000 96 GB (`BASE_GB=65.5`) | EPYC 9534, 64 cores | 75.5 | **93.1** | |
-| 2× RTX A6000 48 GB (`BASE_GB=24`) | EPYC 7F32, 8 cores | 22.1 | 11.8 | **26.7** |
-| 2× 24 GB (A6000 limited to 24 GB, `BASE_GB=7`) | EPYC 7F32, 8 cores | 16.8 | 12.5 | **21.7** |
-| 2× 16 GB (H200 limited to 16 GB, `BASE_GB=3.5`) | Threadripper PRO 7965WX, 24 cores | – | **36.6** | |
+| 2× RTX PRO 6000 96 GB (`BASE_GB=65.5`, TP `60`, `FP4_TOP=0`) | EPYC 9534, 64 cores | 90 | **121** | |
+| 2× 16 GB (H200 limited to 16 GB, `BASE_GB=3.5`) | Threadripper PRO 7965WX, 24 cores | – | **41.3** | |
+| 2× RTX A6000 48 GB (`BASE_GB=24`) | EPYC 7F52, 16 cores | 28.4 | 23.3; **29.7** with `ISOLATE=1` | 29.6 |
+| RTX 4090 + RTX A6000 as helper (`BASE_GB=7`, `HELPER_GB=20`) | EPYC 7F52, 16 cores | 27.4 | – | **33.1** |
 
-With 8 cores, tensor parallel is slower than one GPU: each GPU gets half of the CPU. With a strong CPU the helper does
-not pay: a third 16 GB card as helper for tensor parallel (`GPU=0,1 HELPER_GPU=2`) ran 32.8 against 36.6 without it.
+W1 GSM8K prompts, 30 per row. With few CPU cores, tensor parallel needs `ISOLATE=1`: without it the CPU experts of the
+two ranks fight vLLM's threads for the cores and tensor parallel is slower than one GPU. A helper pays most when the
+main card is small: the 4090 gains 21%, an A6000 (already holding twice the experts) only 4%.
+
+With a strong CPU the helper does not pay: a third 16 GB card as helper for tensor parallel (`GPU=0,1 HELPER_GPU=2`)
+ran 32.8 against 36.6 without it (0.2.0).
 
 ## Install
 
@@ -93,12 +108,18 @@ followed by any `vllm serve` options. A fresh install reproduces the reference s
 
 ## Quick start
 
+Cards under 64 GB run VQ2. 64 GB+ cards run VQ2+FP4 (K=32 FP4 experts per layer) unless `FP4_TOP` is set.
+
 ```bash
-# personal use, 96 GB card: one or two streams, DSpark k=3
+# personal use, 96 GB card (VQ2+FP4, K=32): one or two streams, DSpark k=3
 tandem-serve MODEL=~/models/v41-tandem BASE_GB=65.5 SPEC_N=3
 
-# serving, 96 GB card: up to 32 streams, no drafter
-tandem-serve MODEL=~/models/v41-tandem BASE_GB=65.5
+# serving, 96 GB card: up to 32 streams, no drafter; VQ2 (FP4_TOP=0) is the fastest mode for many streams
+tandem-serve MODEL=~/models/v41-tandem BASE_GB=65.5 FP4_TOP=0
+
+# 96 GB card, more FP4 experts (VQ2+FP4, K=52: KL 0.109, 79 tok/s). A fixed FP4_TOP=K takes K x 0.72 GiB
+# (37.5 here) and BASE_GB is then the VQ cache alone: 65.5 - 37.5 = 28. The package holds up to K=64 (BASE_GB=19).
+tandem-serve MODEL=~/models/v41-tandem BASE_GB=28 FP4_TOP=52
 
 # 32 GB card + 128 GB RAM box (RTX 5090; up to 8 streams: STEP_T=8 is picked on cards under 48 GB;
 # the drafter does not fit on 32 GB)
@@ -128,13 +149,54 @@ encoder adds about 1 GiB of VRAM at boot and 1.5 GiB at peak with a large image,
 The first boot builds FlashInfer and CPU kernels (several minutes). Later boots take about 2–4 minutes; most of
 that is pinning the experts in RAM.
 
+## Full FP4 (native quality)
+
+Every routed expert in its original FP4 weights: a GPU cache of FP4 experts, misses computed by the CPU in FP4.
+Same-token KL to the reference about 0.009 (VQ2 0.150). Slower than VQ2 (FP4 moves twice the bytes) and it needs
+much more RAM (see [RAM per box](#ram-per-box)). Download the original checkpoint too
+(`hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir ~/models/v41-1017`).
+
+```bash
+# the Tandem package + the original checkpoint (experts staged from the checkpoint at boot)
+tandem-serve MODEL=~/models/v41-tandem FULL_FP4=~/models/v41-1017 GPU=0,1 SPLIT=tp BASE_GB=73
+
+# the original checkpoint alone, no package
+tandem-serve MODEL=~/models/v41-1017 GPU=0,1 SPLIT=tp BASE_GB=73 RANK=~/models/v41-tandem/fp4hot/ranking.tsv
+```
+
+- `BASE_GB` is the FP4 expert cache per GPU (73 on a 96 GB card; 65.5 on one GPU).
+- `SPLIT=tp` (two GPUs): each GPU holds half of every cached expert, about 5% faster than the default `SPLIT=ep`.
+- `RANK=` (optional; one small file from the package repo, `fp4hot/ranking.tsv`) warm-starts the cache with the
+  most-routed experts. Without it the cache starts empty and fills as it serves (the first minutes are slower).
+- With the package, Engram is the package's 4-bit tables (97 GiB, or `ENGRAM=files`); checkpoint only, Engram stays
+  FP8 from the checkpoint (189 GiB pinned).
+- Boot: about 13 minutes checkpoint-only on NVMe (less when the checkpoint is in the page cache).
+
+| 2× RTX PRO 6000 + EPYC 9534, one stream | decode tok/s (W1) | same-token KL |
+|---|---|---|
+| VQ2 (`FP4_TOP=0`) | 121–122 | 0.150 |
+| full FP4, package + checkpoint, `SPLIT=tp` | 102–104 | 0.0093 |
+| full FP4, checkpoint only, `SPLIT=tp` | 104 | 0.0087 |
+| full FP4, checkpoint only, `SPLIT=ep` | 97 | |
+
+Full FP4 keeps the CPU busy (about 6 CPU expert pairs per token): on a box that heat-soaks, sustained load settles a
+few percent below the first minutes (here about 103 fresh, 99–100 after several minutes of back-to-back load). On
+several GPUs the launcher pins the CPU experts away from vLLM's threads (`ISOLATE=1`, 16 workers per GPU; `ISOLATE=0`
+to opt out). Full FP4 does not batch well: more streams mostly add CPU work (see [Speed by streams](#speed-by-streams)).
+Use it for the best quality at one to a few streams, and expect long prompts to wait several times longer than with VQ2
+(92k tokens: 74 s on two GPUs; see [Prefill](#prefill-time-to-the-first-token)).
+
 ## Settings
 
 | setting | meaning |
 |---|---|
-| `MODEL=` | package directory (required) |
-| `BASE_GB=` | GPU cache for the VQ experts, in GiB. Give it what is left of the card after KV and the drafter. Larger is faster (BASE 65.5 vs 60: +6–9%). |
-| `FP4_TOP=K` | keep the K most-routed experts per layer in FP4 (0–64). Better quality; about 10–16% slower at 1–4 streams, about half the per-stream speed at 16 streams (smaller VQ cache). Use it for quality-first, few-stream use. |
+| `MODEL=` | package directory, or the original checkpoint for checkpoint-only full FP4 (required) |
+| `BASE_GB=` | GPU memory for the experts, per GPU, in GiB. Give it what is left of the card after KV and the drafter (65.5 on a 96 GB card). Larger is faster. On 64 GB+ cards with `FP4_TOP` unset, the FP4 hot set takes up to half of it (at most 32 experts per layer, 0.72 GiB per expert per layer, split over the GPUs) and the VQ cache the rest; the chosen K is logged. In full FP4 it is the FP4 expert cache. |
+| `FP4_TOP=K` | fixed number of most-routed experts per layer kept in FP4 (0–64); `BASE_GB` is then the VQ cache alone. `FP4_TOP=0` is the fastest (one RTX PRO 6000, 0.3.0: K 0 / 32 / 52 / 64 = 90 / 82 / 79 / 77 decode tok/s at KL 0.150 / 0.120 / 0.109 / 0.099). Each K takes 0.72 GiB of GPU memory, split over the GPUs (K=52: 37.5 GiB on one GPU), on top of `BASE_GB`. At 16+ streams K costs more (about half the per-stream speed at K=52). |
+| `FULL_FP4=<dir>` | full FP4 from the original checkpoint at `<dir>` (see [Full FP4](#full-fp4-native-quality)); defaults to `MODEL` when `MODEL` is the checkpoint |
+| `SPLIT=ep\|tp` | two GPUs: each GPU owns whole experts (`ep`, default) or half of every expert (`tp`, full FP4 only, about 5% faster) |
+| `RANK=<file>` | checkpoint-only full FP4: the package's `fp4hot/ranking.tsv`, warm-starts the FP4 cache |
+| `ISOLATE=0/1` | several GPUs: vLLM's threads on 2 cores, the CPU experts on the rest (default 1 for full FP4) |
 | `SPEC_N=k` | DSpark speculative decoding with the package's drafter, k draft tokens. Pays off at 1–2 streams. |
 | `STEP_T=` | largest decode step in tokens (streams × (1+k)). Default 32 without a drafter, 8 with one. |
 | `NUM_SEQS=` | concurrent streams; default `STEP_T/(1+k)` |
@@ -150,13 +212,57 @@ that is pinning the experts in RAM.
 | `GPU=`, `PORT=`, `HOST=`, `ALLOW=cidr,...`, `PANEL=1` | device(s) (`GPU=0,1`: tensor parallel), network, client allowlist, status page at `/tandem/` |
 | `HELPER_GPU=`, `HELPER_GB=` | helper GPU and its expert cache in GiB (default 20); see [Two GPUs](#two-gpus) |
 
-## Measured (RTX PRO 6000 96 GB + EPYC 9534, DDR5-4800)
+## Measured
+
+RTX PRO 6000 96 GB + EPYC 9534 (64 cores, DDR5-4800) unless a table says otherwise.
+
+### Speed by streams
+
+W1 prompts (GSM8K), greedy, no drafter. 1 stream: decode tok/s of the stream. 4 and 32 streams: all generated
+tokens / wall time (prefill and queueing included). One stream by wall time: VQ2 78 / 108 (1 / 2 GPUs), full FP4
+45 / 86.
+
+| | 1 stream | 4 streams | 32 streams |
+|---|---|---|---|
+| VQ2, 1 GPU (`BASE_GB=65.5 FP4_TOP=0`) | 90 | 178 | 252–266 |
+| VQ2, 2 GPUs (`GPU=0,1 BASE_GB=60 FP4_TOP=0`) | 121 | 282 | 491 |
+| VQ2+FP4 K=32, 1 GPU (`BASE_GB=65.5`, the default) | 82 | not run | not run |
+| full FP4, 1 GPU (`BASE_GB=65.5`) | 71 | 59 | 68 |
+| full FP4, 2 GPUs (`GPU=0,1 SPLIT=tp BASE_GB=73`) | 103 | 193 | 224 |
+
+VQ2 is the many-streams mode. Full FP4 computes every expert the GPU cache misses on the CPU in FP4, so more
+streams mostly add CPU work.
+
+### RAM per box
+
+Measured peak system memory use while serving (pinned buffers included):
+
+| mode | 1 GPU | 2 GPUs |
+|---|---|---|
+| VQ2 (`FP4_TOP=0`) | 240 GiB | 378 GiB |
+| VQ2+FP4, K=32 (default on 64 GB+ cards) | 295 GiB | |
+| VQ2+FP4, `FP4_TOP=52` / `64` | 273 / 286 GiB | |
+| full FP4, package + checkpoint | 376 GiB | 378 GiB |
+| full FP4, package + checkpoint, `ENGRAM=files` | | 281 GiB |
+| full FP4, checkpoint only | | 473 GiB |
+
+- The FP4 hot set pins the package's FP4 expert store too (about 55 GiB more). On a 256 GB box use `FP4_TOP=0`.
+- VQ2 on two GPUs currently pins every expert once per GPU: about 380 GiB. A fix is planned; until then a 256 GB
+  box runs VQ2 on one GPU, or on two with `RAM_GB=250` (about 250 GiB, 13% slower).
+- Checkpoint-only full FP4 keeps the checkpoint's FP8 Engram (189 GiB pinned against 97 GiB for the package's 4-bit
+  Engram), and `ENGRAM=files` needs the package.
+- Full FP4 on a 512 GB box: package + checkpoint with `ENGRAM=files`.
+- Less RAM for VQ2: `RAM_GB=N` pins only the N GiB of most-routed experts and reads the rest from the package files
+  (with read-ahead of the next layer's predicted experts); `ENGRAM=files` reads Engram rows from the files instead of
+  pinning the 97 GiB tables. 128 GB box: `RAM_GB=90 ENGRAM=files` (see [Quick start](#quick-start)).
+
+### Streams, decode only (VQ2, 0.2.4; 0.3.0 is the same or faster)
 
 System decode tok/s, all streams active (512-token GSM8K answers, thinking high):
 
 | shape | drafter | 1 stream | 2 | 4 | 8 | 16 | 32 |
 |---|---|---|---|---|---|---|---|
-| 96 GB card (BASE 65.5) | off | 65 | 115 | 182 | 284 | 359 | 414 |
+| 96 GB card, VQ2 (BASE 65.5; 0.3.0: add `FP4_TOP=0`) | off | 65 | 115 | 182 | 284 | 359 | 414 |
 | 96 GB card | k=3 | 124 | 194 | | | | |
 
 - At 8+ streams the drafter does not help. Serve without it. With the drafter and `STEP_T=32` the card fits only
@@ -166,33 +272,53 @@ System decode tok/s, all streams active (512-token GSM8K answers, thinking high)
   experts sets the speed. With `IMAGES=1` and `BASE_GB=11`: a 2400×2400 image is read in 3–7 s to the first token; peak
   VRAM 30.8 of 32 GB.
 
-Other GPUs, GSM8K-50, one stream, thinking low (decode tok/s; the CPU matters as much as the card):
+### Other GPUs
 
-| GPU + CPU | settings | correct | tok/s |
-|---|---|---|---|
-| H200 141 GB + Threadripper PRO 7965WX (24 cores) | `BASE_GB=100` | 49/50 | 60.7 |
-| H200 + Threadripper PRO 7965WX | `BASE_GB=24 KV_GB=2 STEP_T=8` | 50/50 | 55.3 |
-| 2× RTX PRO 6000 96 GB + EPYC 9534 | `GPU=0,1 BASE_GB=65.5` | 50/50 | 93.1 |
-| RTX PRO 6000 96 GB + EPYC 9534 | `BASE_GB=65.5` | 49/50 | 75.5 |
-| RTX 6000 Ada 48 GB + EPYC 7F32 8 cores | `BASE_GB=24 KV_GB=2 STEP_T=8` | 50/50 | 25.5 |
-| RTX A6000 48 GB + EPYC 7F32 8 cores | `BASE_GB=24 KV_GB=2 STEP_T=8` | 49/50 | 22.1 |
-| RTX A6000 + A6000 helper + EPYC 7F32 | same + `HELPER_GPU=1 HELPER_GB=40` | 50/50 | 26.7 |
+0.3.0, W1 GSM8K prompts, one stream, decode tok/s (the CPU matters as much as the card):
+
+| GPU + CPU | mode | settings | correct | tok/s |
+|---|---|---|---|---|
+| 2× RTX PRO 6000 96 GB + EPYC 9534 | VQ2 | `GPU=0,1 BASE_GB=60 FP4_TOP=0` | 30/30 | 121–125 |
+| RTX PRO 6000 96 GB + EPYC 9534 | VQ2 | `BASE_GB=65.5 FP4_TOP=0` | 29/30 | 90 |
+| RTX PRO 6000 96 GB + EPYC 9534 | VQ2+FP4, K=32 (default) | `BASE_GB=65.5` | 29/30 | 82 |
+| H200 141 GB + Threadripper PRO 7965WX (24 cores) | VQ2 | `BASE_GB=100 FP4_TOP=0` | 29/30 | 70.9 |
+| H200 + Threadripper PRO 7965WX | VQ2+FP4, K=32 (default) | `BASE_GB=100` | 29/30 | 64.5 |
+| H200 + Threadripper PRO 7965WX | full FP4 | `BASE_GB=100 FULL_FP4=...` | 30/30 | 67.7 |
+| RTX A6000 48 GB + EPYC 7F52 16 cores | VQ2 (default below 64 GB) | `BASE_GB=24 RAM_GB=180 ENGRAM=files` | 29/30 | 28.4 |
+| RTX 4090 24 GB + EPYC 7F52 16 cores | VQ2 (default below 64 GB) | `BASE_GB=7 KV_GB=2 STEP_T=8 RAM_GB=180 ENGRAM=files` | 20/20 | 27.4 |
+
+On an H200, full FP4 decodes almost as fast as VQ2 (its HBM makes the FP4 cache cheap); its prefill is still much
+slower (below).
 
 Quality (thinking low, greedy). Reference: the original FP4 model on stock vLLM 0.32 (4× H200).
 
-| test | original FP4 (reference) | VQ + FP4 top 52 | VQ only |
+| test | original FP4 (reference) | full FP4 | VQ2+FP4, K=52 | VQ2+FP4, K=32 | VQ2 |
+|---|---|---|---|---|---|
+| same-token KL to the reference (8,505 positions) | 0 | 0.0075–0.0093 | 0.110 | 0.120 | 0.150 |
+| GSM8K-200 | 192 | not run | 194 | not run | 192 |
+| GPQA-diamond 198 | 161 (81.3%) | not run | 152 (76.8%) | not run | 145 (73.2%) |
+| passkey retrieval, 8k / 32k / 94k tokens × 3 depths | 9/9 | not run | 9/9 | not run | 9/9 |
+
+The 2-bit experts cost GPQA accuracy (−8 points VQ2, −4.5 VQ2+FP4 at K=52; both significant against the
+reference); easier tasks and long-context retrieval do not show it. Pick VQ2+FP4 (a higher `FP4_TOP`, up to 64) or full FP4 when quality matters more
+than many-stream speed.
+
+### Prefill (time to the first token)
+
+RTX PRO 6000 96 GB + EPYC 9534, one prompt, nothing else running:
+
+| mode | 4k tokens | 31k | 92k |
 |---|---|---|---|
-| GSM8K-200 | 192 | 194 | 192 |
-| GPQA-diamond 198 | 161 (81.3%) | 152 (76.8%) | 145 (73.2%) |
-| passkey retrieval, 8k / 32k / 94k tokens × 3 depths | 9/9 | 9/9 | 9/9 |
+| VQ2, 1 GPU | 2.4 s | 5.3 s | 16.9 s (5,500 tok/s) |
+| VQ2+FP4, K=32, 1 GPU (default) | 2.5 s | 7.5 s | 23.1 s |
+| VQ2, 2 GPUs | 1.9 s | 5.7 s | 17.7 s |
+| full FP4, 2 GPUs (`SPLIT=tp`) | 3.0 s | 24.9 s | 74.1 s |
+| full FP4, 1 GPU | 5.8 s | 46.8 s | 136 s |
 
-The 2-bit experts cost GPQA accuracy (−8 points VQ only, −4.5 with the FP4 hot set; both significant against the
-reference); easier tasks and long-context retrieval do not show it. Pick `FP4_TOP=52` when quality matters more than
-many-stream speed.
-
-Long prompts on a 96 GB card prefill at about 5,600 tok/s: a 94k-token prompt waits 16.8 s for its first token
-(0.2.1: 70 s). On one 24 GB card (RTX 4090, `BASE_GB=7`) a 16k prompt takes about 60 s and a 31k prompt 66–86 s; two
-16 GB cards in tensor parallel take 37 s for 31k.
+Full FP4 prefills 4–8× slower than VQ2 (smaller prompt chunks, and every expert a chunk uses is loaded on the GPU in
+FP4): use it for short prompts, or a faster prefill comes in a later release. Smaller cards, VQ2: one RTX 4090
+(`BASE_GB=7`) takes about 120 s for a 16k prompt while two chats keep decoding; two 16 GB cards in tensor parallel take
+70 s for 31k.
 
 ## Package format
 
@@ -201,21 +327,20 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.2.4 |
+| model | status in 0.3.0 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
+| DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
 | DeepSeek-V4-Flash | runs on the engine with plain 2-bit experts; not packaged or validated |
 | Qwen3.8-Flash-Next and other MoE models | planned; each needs its own expert package and quality check |
 
-The original FP4 checkpoint is not served directly: the CPU experts compute VQ / 2-bit codes, not FP4. For original
-precision with a lot of host RAM (about 512 GB), vLLM-Moet's MoET hybrid runs the original checkpoint with FP4 CPU
-experts (on our box: native quality, about 60 tok/s single stream, 455 GiB resident). A later Tandem release adds a
-quality setting from VQ + FP4 top 52 up to all-FP4.
+For comparison, vLLM-Moet's MoET hybrid also runs the original checkpoint with FP4 CPU experts: on the same 2× RTX
+PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 102–104 at KL 0.009, and VQ2 121.
 
 ## Built on
 
 - **[vLLM](https://github.com/vllm-project/vllm)** 0.31.0 (Apache-2.0): the serving engine. Tandem installs the
-  stock wheel and replaces 65 of its files.
+  stock wheel and replaces 75 of its files.
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** (Apache-2.0): the expert-offload engine Tandem is a fork of: the
   2-bit expert planes and SM120 kernels, the GPU expert cache with exact miss replay, the FP4 tier and its
   confidence gate (available here, off by default for V4.1).
@@ -223,6 +348,30 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
   experts, DSpark drafter support with offloaded experts, the lite package format and its loader, huge-page pinned
   stores, the helper GPU, portable expert kernels for SM90/SM89/SM86, and the port to vLLM 0.31 / DeepSeek-V4.1
   (SM120 attention fixes; split-KV sparse-MLA below SM90).
+- **[vLLM-Moet hybrid](https://github.com/kacper-daftcode/vLLM-Moet)** (Apache-2.0, tools/dsv41_sm120): ideas for
+  our small-batch MXFP8 GEMV (one MMA per 32-value block, K split across warps) and for the CPU expert prefetch
+  (streaming the next experts into the CPU caches between jobs). Our implementations are our own and cover SM89/SM120
+  (GEMV) and AVX-512/AVX2 (CPU).
+- **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
+  router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.3.0
+
+- Full FP4 (native quality, KL 0.009): `FULL_FP4=<checkpoint>` with the package, or the original checkpoint alone
+  (`MODEL=<checkpoint>`). 2× RTX PRO 6000: 102–104 tok/s at one stream. See [Full FP4](#full-fp4-native-quality).
+- Faster VQ2 decode: one RTX PRO 6000 74 → 90 tok/s at one stream, two 90 → 121, RTX 4090 24.4 → 27.4, RTX A6000
+  24.9 → 28.4 (both `RAM_GB=180 ENGRAM=files`), H200 TP2 +27% (measured during development; not re-checked on the
+  final build). From a fused,
+  deterministic expert-output merge, a one-launch decode routing, the SiLU, activation quantization and expert-input
+  gather fused into fewer launches, a small-batch MXFP8 GEMV for the dense layers (SM120), the WO-A projection as a
+  W8A16 grouped GEMM below SM100 (+3% on an A6000), and smaller CPU-expert add blocks. Same-token KL unchanged
+  (0.149–0.150).
+- FP4 hot set by default on 64 GB+ cards (RTX PRO 6000, H100, H200): with `FP4_TOP` unset, `BASE_GB` is the whole
+  expert budget and the launcher keeps up to 32 FP4 experts per layer (KL 0.149 → 0.121, about 14% slower at one
+  stream). `FP4_TOP=0` gives the 0.2.4 behavior. Smaller cards keep `FP4_TOP=0` (the 0.2.4 default).
+- Several GPUs: `ISOLATE=1` pins the CPU experts away from vLLM's threads (default for full FP4; two A6000s on a
+  16-core EPYC 7F52, VQ2: 23.3 → 29.7 tok/s).
+- CPU experts: VQ codebook reads tuned for Zen 4/5; explicit pool cores.
 
 ## Changes in 0.2.4
 
@@ -281,7 +430,7 @@ quality setting from VQ + FP4 top 52 up to all-FP4.
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.2.4
+## Not in 0.3.0
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
-- Original-precision experts on the CPU (see [Models](#models)).
+- Full FP4 with a helper GPU, and a partly pinned full FP4 for 256 GB boxes (planned).

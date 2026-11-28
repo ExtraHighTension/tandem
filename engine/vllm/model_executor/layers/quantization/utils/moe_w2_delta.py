@@ -112,6 +112,13 @@ LAST_FORCE_TIMING: dict | None = None
 # policies in a simulator instead of restarting the 159B model each round.
 _CAPTURE = os.getenv("VLLM_MOE_W2_DELTA_CAPTURE", "")
 _CAPTURE_TICKS = int(os.getenv("VLLM_MOE_W2_DELTA_CAPTURE_TICKS", "20000"))
+# which tier records (full FP4: the routing reaches the FP4 pool = tag "delta");
+# "{rank}" in the path is replaced by the TP rank (each rank writes its own file)
+_CAPTURE_TAG = os.getenv("VLLM_MOE_W2_DELTA_CAPTURE_TAG", "base")
+# seen-window delivery: 1 = every step reaches the manager (zero the
+# accumulator at the host copy); 0 = the old reset that dropped the steps
+# between a copy and its consume (A/B only)
+_ACCUM_FIX = os.getenv("VLLM_MOE_W2_SEEN_ACCUM_FIX", "1") == "1"
 
 # Promotion/eviction policy (chosen via offline trace replay; see tools/delta_sim.py).
 # "need" (gate-driven, the right default for a memory-bound decoder): the FP4 pool
@@ -177,16 +184,29 @@ _POOL_HEAT_VERSION = "pool-heat-v1"
 # layer or an out-of-range expert ABORTS the boot — silently trimming would
 # serve a different membership than the experiment declares.
 _STATIC_LIST = os.getenv("VLLM_MOE_W2_DELTA_STATIC", "")
+_FP4_FULL = os.getenv("VLLM_MOE_W2_FP4_FULL", "") != ""
+# full FP4: the FP4 tier's manager promotions go through the DIRECT_ASYNC
+# path (planned on the host, issued stream-ordered at the next step start)
+# instead of a synchronous copy the runner's manager-idle safe-point waits
+# for (PP1: the sync copies cost more than the misses they saved).
+_FP4_ASYNC = os.getenv("VLLM_MOE_W2_FP4_ASYNC", "1") == "1"
+# VLLM_MOE_W2_FREQ_CAP=C (>0): an expert adds at most C to its decayed frequency per consumed window, so one long
+# prefill (thousands of tokens on the same experts) cannot pin the pool for a minute of decode. 0 = token counts.
+# Replay of the SA1 trace (KL prefill + W1), full FP4 freq 5 s: cap 1 -15% missed routes; live (PP4 epyc TP2) neutral:
+# 102.0 fresh, 98.4 after a KL pass (no cap 98.6). Off by default.
+_FREQ_CAP = float(os.getenv("VLLM_MOE_W2_FREQ_CAP", "0"))
 _STATIC_BY_LAYER: dict[int, list[int]] | None = None
 
 
 def static_experts(layer_key: int) -> list[int] | None:
     """The STATIC list's experts of one layer (ascending), None without a
-    list. Malformed rows are left to load_static_membership's checks."""
+    list. Malformed rows are left to load_static_membership's checks.
+    Tensor parallel (moe_w2_ep): only this rank's own experts."""
     global _STATIC_BY_LAYER
     if not _STATIC_LIST:
         return None
     if _STATIC_BY_LAYER is None:
+        from vllm.model_executor.layers.quantization.utils import moe_w2_ep
         by: dict[int, set[int]] = {}
         with open(_STATIC_LIST, encoding="utf-8") as f:
             for line in f:
@@ -197,7 +217,8 @@ def static_experts(layer_key: int) -> list[int] | None:
                     li, ei = (int(x) for x in line.split("\t"))
                 except ValueError:
                     continue
-                by.setdefault(li, set()).add(ei)
+                if moe_w2_ep.local(ei):
+                    by.setdefault(li, set()).add(ei)
         _STATIC_BY_LAYER = {k: sorted(v) for k, v in by.items()}
     return _STATIC_BY_LAYER.get(layer_key, [])
 
@@ -250,6 +271,14 @@ W2_BYTES = 4096 * 2048 // 2           # 4.0 MiB (TP1)
 SLOT_BYTES = W13_BYTES + W2_BYTES     # 12.0 MiB per expert (TP1)
 
 
+def _tp_rank() -> int:
+    try:
+        from vllm.distributed import get_tensor_model_parallel_rank
+        return get_tensor_model_parallel_rank()
+    except Exception:  # noqa: BLE001 - no TP group (tests)
+        return 0
+
+
 class DeltaTier:
     def __init__(self, n_layers: int, n_experts: int, dev,
                  w13_bytes: int = W13_BYTES, w2_bytes: int = W2_BYTES,
@@ -293,6 +322,17 @@ class DeltaTier:
         self._auto_pending = _AUTO and pool_gb is None
         self.n_slots = 0 if self._auto_pending else max(
             int(_gb * 2**30) // self.slot_bytes, 8)
+        # STATIC FP4 list under tensor parallel (moe_w2_ep): a rank pins only
+        # its own experts, so its pool is its share of the list (+2.5% like
+        # the package's sizing), not the whole list's DELTA_GB (RX1: TP2 2x
+        # A6000 OOM'd at boot with the full 23 GiB FP4 pool on each rank)
+        if _STATIC_LIST and pool_gb is None and not self._auto_pending:
+            from vllm.model_executor.layers.quantization.utils import moe_w2_ep
+            if moe_w2_ep.active():
+                own = sum(len(static_experts(li) or [])
+                          for li in range(n_layers))
+                self.n_slots = min(self.n_slots,
+                                   max(int(own * 1.025) + 8, 8))
         # ZEROED, not torch.empty: the capture-safe consumers read slot 0
         # for every non-pooled pair through clamped pointer tables and rely
         # on the bytes being FINITE (the contribution is then zeroed by a
@@ -853,7 +893,7 @@ class DeltaTier:
             cnt_raw = self._seen_host[seen[:, 0], seen[:, 1]]
         if seen.numel() == 0:
             return
-        if _CAPTURE and not self._cap_done and self._tag == "base":
+        if _CAPTURE and not self._cap_done and self._tag == _CAPTURE_TAG:
             # (tick, wall time, [layer, expert, token count]) per consumed window
             self._cap_frames.append((self._tick, time.monotonic(), torch.cat(
                 (seen.to(torch.int32), cnt_raw.to(torch.int32).view(-1, 1)),
@@ -891,7 +931,8 @@ class DeltaTier:
             # the union's token count in count-mode and windows-present
             # in binary mode; both are the per-step-equivalent signal the
             # pre-chaining manager accrued.
-            self._freq[li_idx, ei_idx] += cnt.to(self._freq.dtype)
+            self._freq[li_idx, ei_idx] += (cnt.clamp(max=_FREQ_CAP) if _FREQ_CAP > 0
+                                           else cnt).to(self._freq.dtype)
             if _PROF_PATH:
                 self._prof_freq[li_idx, ei_idx] += cnt.double()
             # refresh last_seen for cached owners; collect promotion
@@ -1106,8 +1147,9 @@ class DeltaTier:
         experiment's declared membership. Returns the number of experts
         promoted (== the deduplicated list length on success)."""
         if not _STATIC_LIST:
-            return 0
+            return self._warm_from_ranking() if _FP4_FULL else 0
         import time as _time
+        from vllm.model_executor.layers.quantization.utils import moe_w2_ep
         t0 = _time.perf_counter()
         pairs: list[tuple[int, int]] = []
         seen_pairs: set[tuple[int, int]] = set()
@@ -1128,7 +1170,7 @@ class DeltaTier:
                         f"moe_w2 static membership: {_STATIC_LIST}:{ln}: "
                         f"({li}, {ei}) out of range "
                         f"[{self.n_layers} layers x {self.E} experts]")
-                if (li, ei) not in seen_pairs:
+                if (li, ei) not in seen_pairs and moe_w2_ep.local(ei):
                     seen_pairs.add((li, ei))
                     pairs.append((li, ei))
         if len(pairs) > self.n_slots:
@@ -1249,7 +1291,7 @@ class DeltaTier:
         hard |= (li < 0)
         hard |= self._step_pin_mask
         hard |= self._layer_pin_mask
-        if _DIRECT_ASYNC and self._tag == "base":
+        if self._async_fill():
             hard |= self._busy_mask()   # queued / in-flight async fills
         blocked = hard | self._seen_host[lic, eic].to(torch.bool)
         # Residency coupling (split-FP4 over the base cache): never evict a
@@ -1431,7 +1473,9 @@ class DeltaTier:
         self._fire_mutate_hooks()
 
     def _async_fill(self) -> bool:
-        return _DIRECT_ASYNC and self._tag == "base" and self._cvt is None
+        return (_DIRECT_ASYNC and self._cvt is None
+                and (self._tag == "base"
+                     or (self._tag == "fp4" and _FP4_FULL and _FP4_ASYNC)))
 
     def _busy_mask(self) -> torch.Tensor:
         """[n_slots] bool: slots with a queued or in-flight async fill (lock
@@ -1476,8 +1520,9 @@ class DeltaTier:
         slot."""
         from vllm.model_executor.layers.quantization.utils import (
             moe_w2_vprefetch)
+        ring = self._tag == "base"   # the lookahead ring is the base tier's
         if not (self._fill_queue or self._unmap_queue
-                or moe_w2_vprefetch._S.ring_queue):
+                or (ring and moe_w2_vprefetch._S.ring_queue)):
             return
         with self._lock:
             fills, self._fill_queue = self._fill_queue, []
@@ -1497,7 +1542,8 @@ class DeltaTier:
                                      v.to(torch.int32).pin_memory().to(
                                          self.dev, non_blocking=True))
             # ring slots become claimable only after their victims' unmaps
-            moe_w2_vprefetch.flush_ring(self)
+            if ring:
+                moe_w2_vprefetch.flush_ring(self)
             if not fills:
                 return
             ev = torch.cuda.Event()
@@ -1598,6 +1644,51 @@ class DeltaTier:
             return 0
         t = layers[layer_key]
         if not t.is_pinned() or t.shape[1] != self.slot_bytes:
+            return 0
+        return t.data_ptr()
+
+    def _warm_from_ranking(self) -> int:
+        """Full FP4: fill ~95% of the (dynamic) pool before capture with the
+        experts the package ranking routes most (calibration counts, across
+        layers; EP: own experts). Membership stays dynamic. FF4: a cold pool
+        missed 3.2 of 6 routed experts per token."""
+        import time as _time
+        from vllm.model_executor.layers.quantization.utils import moe_w2_ep
+        path = os.getenv("VLLM_MOE_W2_BASE_RAM_RANK", "")
+        frac = float(os.getenv("VLLM_MOE_W2_FP4_WARM", "0.95"))
+        if not path or not os.path.exists(path) or frac <= 0:
+            return 0
+        t0 = _time.perf_counter()
+        cand = []
+        with open(path) as f:
+            for ln in f:
+                if ln.startswith("#") or not ln.strip():
+                    continue
+                li, _rk, ei, c = ln.split()[:4]
+                li, ei = int(li), int(ei)
+                if li in self._store and moe_w2_ep.local(ei):
+                    cand.append((int(c), li, ei))
+        cand.sort(key=lambda t: -t[0])
+        pairs = [(li, ei) for _c, li, ei in cand[:int(self.n_slots * frac)]]
+        total = 0
+        for i in range(0, len(pairs), 256):
+            total += self.prefetch_pairs(pairs[i:i + 256])
+        logger.info("moe_w2 [%s] full FP4 warm start: %d experts (%.1f%% of "
+                    "the pool) from %s in %.1f s", self._tag, total,
+                    100.0 * total / max(self.n_slots, 1), path,
+                    _time.perf_counter() - t0)
+        return total
+
+    def host_rows_ptr(self, layer_key: int) -> int:
+        """Address of `layer_key`'s host rows in the slot layout (pinned or
+        pageable RAM; compact owned rows under EP), for the CPU experts of
+        the FP4 tier (full FP4). 0 when the store holds no such tensor."""
+        layers = getattr(self._store, "_layers", None)
+        if layers is None or layer_key not in layers:
+            return 0
+        t = layers[layer_key]
+        if t.device.type != "cpu" or t.dim() != 2 or t.shape[1] != self.slot_bytes \
+                or not t.is_contiguous():
             return 0
         return t.data_ptr()
 
@@ -1717,9 +1808,15 @@ class DeltaTier:
                 # deterministic order). A copy enqueued between consume(N)
                 # and this reset re-delivers window N once (freq counts it
                 # twice, a decayed heuristic) - windows never drop.
-                if self._accum_reset:
+                # (2026-11-26) the accumulator is now zeroed right after the
+                # host copy below (same stream: the copy reads first). The
+                # old reset-at-the-next-step_end after a consume ALSO wiped
+                # the steps merged between that copy and the consume: the
+                # manager saw ~1 step in 3 at 90 steps/s (routing capture:
+                # 2136 frames, each one step, over ~6400 decode steps).
+                if self._accum_reset and not _ACCUM_FIX:
                     self._seen_accum.zero_()
-                    self._accum_reset = False
+                self._accum_reset = False
                 self._seen_accum.add_(self.seen)
                 self.seen.zero_()
                 if not self._snapshot_pending:
@@ -1737,6 +1834,8 @@ class DeltaTier:
                     # delivered by the next copy.
                     self._seen_host.copy_(self._seen_accum,
                                           non_blocking=True)
+                    if _ACCUM_FIX:
+                        self._seen_accum.zero_()
                     event = torch.cuda.Event()
                     event.record(self._stream)
                     self._snapshot_event = event
@@ -2196,6 +2295,16 @@ class DeltaTier:
         this layer's in-flight experts as victims. Returns experts fetched."""
         if self._frozen or layer_key not in self._store:
             return 0
+        if self._tag == "fp4" and self._async_fill():
+            # async manager fills (full FP4): the host mirror already says
+            # "resident" for queued / in-flight fills. A prefill reads the
+            # pool with no host fallback, so issue the queue and order the
+            # forward stream after every in-flight copy + mapping first.
+            self.flush_fills()
+            main = torch.cuda.current_stream(self.dev)
+            with self._lock:
+                for done, _slots in self._fills_inflight:
+                    main.wait_event(done)
         ids = ids.unique().long()
         mark_seen(self.seen[layer_key], ids.to(self.dev))
         # ONE DtoH for the whole call (perf, 2026-07-30): the profiler put
@@ -2251,7 +2360,12 @@ class DeltaTier:
             # from the resident planes at base quality — benign — while an
             # eviction of a decode-hot slot costs every following step, so
             # the take is non-emergency and hot-protected (flood damper).
-            base = self._tag == "base"
+            # full FP4 (VLLM_MOE_W2_FP4_FULL): the base never serves, so the
+            # FP4 tier's prefill fetch is the emergency one (FF1-FF3: the
+            # hot-protected take left experts out -> zero contributions,
+            # KL 2.42 vs VQ base 0.149)
+            base = self._tag == "base" or (
+                _FP4_FULL and self._tag in ("fp4", "delta"))
             slots = self._take_slots_batch(len(cand), emergency=base,
                                            protect_hot=not base)
             plan = [((li, ei), slot) for (li, ei), slot in zip(cand, slots)]
@@ -2613,11 +2727,12 @@ class DeltaTier:
         # rows: [tick, layer, expert, tokens]; times: [tick, monotonic s]
         arr = np.vstack(rows) if rows else np.zeros((0, 4), np.int32)
         try:
-            with open(_CAPTURE, "wb") as f:
+            path = _CAPTURE.replace("{rank}", str(_tp_rank()))
+            with open(path, "wb") as f:
                 np.savez(f, rows=arr, times=np.array(times, np.float64),
                          n_slots=self.n_slots, E=self.E)
             logger.info("delta capture: %d frames, %d activations -> %s%s",
-                        len(self._cap_frames), arr.shape[0], _CAPTURE,
+                        len(self._cap_frames), arr.shape[0], path,
                         " (final)" if final else "")
         except Exception as e:  # noqa: BLE001 - capture must not kill serving
             logger.warning("delta capture save failed: %s", e)
@@ -3166,7 +3281,9 @@ def get_base_tier(n_layers: int, n_experts: int, dev,
         # experts (E / world per layer), so its prefill layer needs that many
         from vllm.model_executor.layers.quantization.utils import moe_w2_ep
         e_own = -(-n_experts // moe_w2_ep.ids()[0])
-        assert _BASE_TIER.n_slots >= 2 * e_own, (
+        # full FP4 (VLLM_MOE_W2_FP4_FULL): the base pool never serves, any
+        # size goes
+        assert _BASE_TIER.n_slots >= 2 * e_own or _FP4_FULL, (
             f"moe_w2 base cache: pool of {_BASE_TIER.n_slots} slots cannot "
             f"hold even one prefill layer (2 x {e_own} own experts); raise "
             f"VLLM_MOE_W2_BASE_CACHE_GB")

@@ -349,6 +349,12 @@ extern "C" __global__ void __launch_bounds__({threads}, {minb})
 # H200 sweep (K 2048/4096, 8-64 pairs): 4,4,1,4 best or within 3%
 _CFG = tuple(int(x) for x in os.getenv("VLLM_MOE_W2_MMA_CFG",
                                        "4,4,1,4").split(","))
+# w4 (FP4 decode) has its own (nb, wk): 2 x the bytes of a 2-bit row, so fewer
+# n-blocks per CTA (more CTAs at 1-2 pairs) and 8 warps over K. Cold-weight
+# microbench, 1x PRO 6000, K=5120 N=4608: 1 pair 15.6 -> 10.7 us, 2 pairs
+# 20.4 -> 18.3 us (1.23 -> 1.37 TB/s); K=2304: 7.7 -> 5.5, 10.7 -> 9.8 us
+_W4_CFG = tuple(int(x) for x in os.getenv("VLLM_MOE_W2_MMA_W4_CFG",
+                                          "2,8").split(","))
 
 _nvrtc = None
 _modules = []                # keep loaded modules alive
@@ -441,16 +447,20 @@ def make_launchers(ks, cfg=None, dot=None, fallback=None,
     arch = os.getenv("VLLM_MOE_W2_MMA_ARCH") or f"sm_{cap[0]}{cap[1]}"
     src = _SRC
     names = {}
+    tcfg = {}
     for tier in tiers:
         w4, nt = _TIERS[tier]
+        tnb, twk = (_W4_CFG[0], _W4_CFG[1]) if (w4 and cfg is None) else (nb, wk)
+        tmin = max(1, min(minb, 1024 // (32 * twk)))
+        tcfg[tier] = (tnb, twk)
         for k in ks:
             if k % 64:
                 continue
-            name = f"moe_{tier}_mma_k{k}_nb{nb}_wk{wk}_b{minb}_{dot}"
+            name = f"moe_{tier}_mma_k{k}_nb{tnb}_wk{twk}_b{tmin}_{dot}"
             names[(tier, k)] = name
-            src += _ENTRY.format(threads=32 * wk, name=name, K=k, NB=nb,
-                                 WK=wk, F16=int(dot == "f16"), W4=w4, NT=nt,
-                                 minb=minb)
+            src += _ENTRY.format(threads=32 * twk, name=name, K=k, NB=tnb,
+                                 WK=twk, F16=int(dot == "f16"), W4=w4, NT=nt,
+                                 minb=tmin)
     img = _compile(src, arch)
     cu = moe_w2_cubit._driver()
     mod = ctypes.c_void_p()
@@ -463,7 +473,8 @@ def make_launchers(ks, cfg=None, dot=None, fallback=None,
         moe_w2_cubit._ck(cu.cuModuleGetFunction(ctypes.byref(fn), mod,
                                                 name.encode()),
                          f"cuModuleGetFunction {name}")
-        fns[key] = _launcher(fn, key[1], nb, wk, (fallback or {}).get(key),
+        tnb, twk = tcfg[key[0]]
+        fns[key] = _launcher(fn, key[1], tnb, twk, (fallback or {}).get(key),
                              dot, key[0])
     return fns
 

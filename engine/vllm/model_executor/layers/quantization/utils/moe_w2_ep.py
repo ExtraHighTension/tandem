@@ -43,6 +43,22 @@ def ids() -> tuple[int, int]:
         return 1, 0
 
 
+@functools.cache
+def tp_ids() -> tuple[int, int]:
+    """(world, rank) of the tensor-parallel group whether or not the experts
+    are split by ownership (EP off: every rank holds a 1/world slice of every
+    expert, plain TP); (1, 0) outside TP."""
+    try:
+        from vllm.distributed.parallel_state import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+        return (get_tensor_model_parallel_world_size(),
+                get_tensor_model_parallel_rank())
+    except Exception:  # noqa: BLE001 - no TP group (offline tools)
+        return 1, 0
+
+
 def active() -> bool:
     return ids()[0] > 1
 

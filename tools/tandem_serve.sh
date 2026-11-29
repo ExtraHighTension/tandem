@@ -193,7 +193,9 @@ if [ -n "${FULL_FP4:-}" ]; then
   export VLLM_MOE_W2_BASE_NULL=${VLLM_MOE_W2_BASE_NULL:-1}
   NB=1; [ "$VLLM_MOE_W2_BASE_NULL" = 1 ] && NB=0.25
   export VLLM_MOE_W2_DELTA_GB=$(awk "BEGIN{print $BASE_GB - $NB}")
-  FP4_TOP=0 BASE_GB=$NB STEP_T=${STEP_T:-8} CHUNK=${CHUNK:-4096}
+  # 16k-token prompt chunks on 90 GB+ cards (2x PRO 6000, 92k prompt: 74 -> 35 s; 32k chunks run out of memory)
+  _M=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${GPU%%,*}" 2>/dev/null | head -1 || true)
+  FP4_TOP=0 BASE_GB=$NB STEP_T=${STEP_T:-8} CHUNK=${CHUNK:-$([ "${_M:-0}" -ge 90000 ] && echo 16384 || echo 4096)}
   echo "full FP4: FP4 pool $VLLM_MOE_W2_DELTA_GB GiB per GPU from $FULL_FP4" >&2
 fi
 if [ -z "${FP4_TOP:-}" ]; then

@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.3.0
+# Tandem-vLLM 0.3.1
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -21,11 +21,14 @@ Three modes, from the same package download (full FP4 also needs the original ch
 Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`, because those cards default to
 VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.150).
 
-New in 0.3.0:
-- [full FP4](#full-fp4-native-quality) at native quality (KL 0.009): 103 decode tok/s at one stream on two RTX PRO 6000,
-  also served straight from the original checkpoint;
-- VQ2+FP4 (K=32) is the default on 64 GB+ cards;
-- faster VQ2 decode: one RTX PRO 6000 74 → 90 tok/s at one stream, two 90 → 121.
+New in 0.3.1:
+- full FP4 prefills 3× faster: a 92k-token prompt waits 25 s for its first token on two RTX PRO 6000 (was 74 s);
+- VQ2 on two GPUs pins about 245 GiB of RAM instead of 378 (a 256 GB box with `ENGRAM=files`), and prefills 92k
+  tokens in 11.6 s (was 17.7).
+
+0.3.0 added [full FP4](#full-fp4-native-quality) at native quality (KL 0.009, 103 decode tok/s at one stream on two
+RTX PRO 6000, also straight from the original checkpoint), VQ2+FP4 (K=32) as the default on 64 GB+ cards, and faster
+VQ2 decode.
 
 ## Hardware
 
@@ -35,9 +38,9 @@ built for workstation and server-class machines:
 | | recommended | practical minimum (estimate) | runs, slowly |
 |---|---|---|---|
 | GPU | 96 GB SM120 (RTX PRO 6000 Blackwell) | 48 GB, 2× 24 GB (main + helper GPU), or 2× 16 GB (tensor parallel) | 32 GB (RTX 5090: `BASE_GB=10`, no drafter); one 24 GB card (`BASE_GB=7`) |
-| RAM | 256 GB+ for one GPU (`FP4_TOP=0`), 384 GB+ for two (all experts and Engram pinned; see [RAM per box](#ram-per-box)) | 128 GB + RAID0 NVMe | 128 GB (`RAM_GB=90 ENGRAM=files`) |
+| RAM | 256 GB+ for VQ2 on one or two GPUs (`FP4_TOP=0`; `ENGRAM=files` on a 256 GB box; see [RAM per box](#ram-per-box)) | 128 GB + RAID0 NVMe | 128 GB (`RAM_GB=90 ENGRAM=files`) |
 | CPU | AVX-512, 16+ cores, DDR5 (the CPU experts are memory-bandwidth-bound) | AVX2, 8+ cores | |
-| speed, 1 / 4 / 32 streams (VQ2) | 90 / 178 / 266 tok/s on one GPU, 121 / 282 / 491 on two ([Speed by streams](#speed-by-streams)) | | 16 / 20 / – tok/s |
+| speed, 1 / 4 / 32 streams (VQ2) | 90 / 178 / 266 tok/s on one GPU, 124 / 286 / 506 on two ([Speed by streams](#speed-by-streams)) | | 16 / 20 / – tok/s |
 
 Also needed: 300 GB of disk for the package (NVMe), Linux x86-64, an NVIDIA driver with the CUDA 13.x toolkit
 (nvcc), Python 3.12 and g++.
@@ -80,7 +83,7 @@ decode tok/s:
 
 | GPUs | CPU | one GPU | tensor parallel | helper GPU |
 |---|---|---|---|---|
-| 2× RTX PRO 6000 96 GB (`BASE_GB=65.5`, TP `60`, `FP4_TOP=0`) | EPYC 9534, 64 cores | 90 | **121** | |
+| 2× RTX PRO 6000 96 GB (`BASE_GB=65.5`, TP `60`, `FP4_TOP=0`) | EPYC 9534, 64 cores | 90 | **124** | |
 | 2× 16 GB (H200 limited to 16 GB, `BASE_GB=3.5`) | Threadripper PRO 7965WX, 24 cores | – | **41.3** | |
 | 2× RTX A6000 48 GB (`BASE_GB=24`) | EPYC 7F52, 16 cores | 28.4 | 23.3; **29.7** with `ISOLATE=1` | 29.6 |
 | RTX 4090 + RTX A6000 as helper (`BASE_GB=7`, `HELPER_GB=20`) | EPYC 7F52, 16 cores | 27.4 | – | **33.1** |
@@ -174,7 +177,7 @@ tandem-serve MODEL=~/models/v41-1017 GPU=0,1 SPLIT=tp BASE_GB=73 RANK=~/models/v
 
 | 2× RTX PRO 6000 + EPYC 9534, one stream | decode tok/s (W1) | same-token KL |
 |---|---|---|
-| VQ2 (`FP4_TOP=0`) | 121–122 | 0.150 |
+| VQ2 (`FP4_TOP=0`) | 124 | 0.150 |
 | full FP4, package + checkpoint, `SPLIT=tp` | 102–104 | 0.0093 |
 | full FP4, checkpoint only, `SPLIT=tp` | 104 | 0.0087 |
 | full FP4, checkpoint only, `SPLIT=ep` | 97 | |
@@ -183,8 +186,8 @@ Full FP4 keeps the CPU busy (about 6 CPU expert pairs per token): on a box that 
 few percent below the first minutes (here about 103 fresh, 99–100 after several minutes of back-to-back load). On
 several GPUs the launcher pins the CPU experts away from vLLM's threads (`ISOLATE=1`, 16 workers per GPU; `ISOLATE=0`
 to opt out). Full FP4 does not batch well: more streams mostly add CPU work (see [Speed by streams](#speed-by-streams)).
-Use it for the best quality at one to a few streams, and expect long prompts to wait several times longer than with VQ2
-(92k tokens: 74 s on two GPUs; see [Prefill](#prefill-time-to-the-first-token)).
+Use it for the best quality at one to a few streams. Long prompts wait about twice as long as with VQ2 (92k tokens:
+25 s on two GPUs against 11.6 s; see [Prefill](#prefill-time-to-the-first-token)).
 
 ## Settings
 
@@ -225,7 +228,7 @@ tokens / wall time (prefill and queueing included). One stream by wall time: VQ2
 | | 1 stream | 4 streams | 32 streams |
 |---|---|---|---|
 | VQ2, 1 GPU (`BASE_GB=65.5 FP4_TOP=0`) | 90 | 178 | 252–266 |
-| VQ2, 2 GPUs (`GPU=0,1 BASE_GB=60 FP4_TOP=0`) | 121 | 282 | 491 |
+| VQ2, 2 GPUs (`GPU=0,1 BASE_GB=60 FP4_TOP=0`) | 124 | 286 | 506 |
 | VQ2+FP4 K=32, 1 GPU (`BASE_GB=65.5`, the default) | 82 | not run | not run |
 | full FP4, 1 GPU (`BASE_GB=65.5`) | 71 | 59 | 68 |
 | full FP4, 2 GPUs (`GPU=0,1 SPLIT=tp BASE_GB=73`) | 103 | 193 | 224 |
@@ -239,19 +242,19 @@ Measured peak system memory use while serving (pinned buffers included):
 
 | mode | 1 GPU | 2 GPUs |
 |---|---|---|
-| VQ2 (`FP4_TOP=0`) | 240 GiB | 378 GiB |
-| VQ2+FP4, K=32 (default on 64 GB+ cards) | 295 GiB | |
+| VQ2 (`FP4_TOP=0`) | 240 GiB | 245 GiB (273 for a moment at boot) |
+| VQ2+FP4, K=32 (default on 64 GB+ cards) | 258 GiB | |
 | VQ2+FP4, `FP4_TOP=52` / `64` | 273 / 286 GiB | |
 | full FP4, package + checkpoint | 376 GiB | 378 GiB |
 | full FP4, package + checkpoint, `ENGRAM=files` | | 281 GiB |
 | full FP4, checkpoint only | | 473 GiB |
 
-- The FP4 hot set pins the package's FP4 expert store too (about 55 GiB more). On a 256 GB box use `FP4_TOP=0`.
-- VQ2 on two GPUs currently pins every expert once per GPU: about 380 GiB. A fix is planned; until then a 256 GB
-  box runs VQ2 on one GPU, or on two with `RAM_GB=250` (about 250 GiB, 13% slower).
+- `ENGRAM=files` saves about 98 GiB in every mode at no measured speed cost (VQ2 one GPU: 137 GiB; VQ2+FP4 K=32:
+  160 GiB). Use it on a 256 GB box: without it VQ2 fills almost all of the RAM.
+- The FP4 hot set pins the package's FP4 expert store too (18–46 GiB more for K=32–64).
 - Checkpoint-only full FP4 keeps the checkpoint's FP8 Engram (189 GiB pinned against 97 GiB for the package's 4-bit
   Engram), and `ENGRAM=files` needs the package.
-- Full FP4 on a 512 GB box: package + checkpoint with `ENGRAM=files`.
+- Full FP4 needs a 384 GB+ box: package + checkpoint with `ENGRAM=files` (281 GiB on two GPUs).
 - Less RAM for VQ2: `RAM_GB=N` pins only the N GiB of most-routed experts and reads the rest from the package files
   (with read-ahead of the next layer's predicted experts); `ENGRAM=files` reads Engram rows from the files instead of
   pinning the 97 GiB tables. 128 GB box: `RAM_GB=90 ENGRAM=files` (see [Quick start](#quick-start)).
@@ -311,12 +314,12 @@ RTX PRO 6000 96 GB + EPYC 9534, one prompt, nothing else running:
 |---|---|---|---|
 | VQ2, 1 GPU | 2.4 s | 5.3 s | 16.9 s (5,500 tok/s) |
 | VQ2+FP4, K=32, 1 GPU (default) | 2.5 s | 7.5 s | 23.1 s |
-| VQ2, 2 GPUs | 1.9 s | 5.7 s | 17.7 s |
-| full FP4, 2 GPUs (`SPLIT=tp`) | 3.0 s | 24.9 s | 74.1 s |
-| full FP4, 1 GPU | 5.8 s | 46.8 s | 136 s |
+| VQ2, 2 GPUs | 1.2 s | 3.8 s | 11.6 s |
+| full FP4, 2 GPUs (`SPLIT=tp`) | 2.4 s | 8.0 s | 24.7 s |
+| full FP4, 1 GPU | 4.9 s | 13.3 s | 41.1 s |
 
-Full FP4 prefills 4–8× slower than VQ2 (smaller prompt chunks, and every expert a chunk uses is loaded on the GPU in
-FP4): use it for short prompts, or a faster prefill comes in a later release. Smaller cards, VQ2: one RTX 4090
+Full FP4 prefills about 2× slower than VQ2: every expert a prompt chunk uses is loaded on the GPU in FP4, twice VQ2's
+bytes (0.3.0: 4–8× slower). Smaller cards, VQ2: one RTX 4090
 (`BASE_GB=7`) takes about 120 s for a 16k prompt while two chats keep decoding; two 16 GB cards in tensor parallel take
 70 s for 31k.
 
@@ -327,7 +330,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.3.0 |
+| model | status in 0.3.1 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -354,6 +357,15 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   (GEMV) and AVX-512/AVX2 (CPU).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.3.1
+
+- Full FP4 prefill 3× faster: 16k-token prompt chunks on 90 GB+ cards (was 4k), and the next layer's FP4 experts
+  copied to the GPU while the current layer computes. Two RTX PRO 6000, 92k-token prompt: 74 → 25 s to the first
+  token; one GPU 136 → 41 s. Decode unchanged.
+- VQ2 on two GPUs: each GPU's CPU engine pins only the experts it owns (378 → about 245 GiB RAM), and a long prompt no longer
+  copies the other GPU's experts (92k prompt 17.7 → 11.6 s; decode 121 → 124 tok/s at one stream, 32 streams 491 → 506).
+- README: RAM for VQ2+FP4 K=32 is 258 GiB (0.3.0 said 295, a one-off peak); `ENGRAM=files` advice for 256 GB boxes.
 
 ## Changes in 0.3.0
 
@@ -430,7 +442,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.3.0
+## Not in 0.3.1
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Full FP4 with a helper GPU, and a partly pinned full FP4 for 256 GB boxes (planned).

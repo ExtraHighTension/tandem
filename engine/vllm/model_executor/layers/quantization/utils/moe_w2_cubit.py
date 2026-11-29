@@ -2750,6 +2750,13 @@ def _finish_layer(layer, layer_key, dev, planes13, sc13, planes2, sc2,
             # boot.
             kw = (dict(files=_pc.layer_files(_tl), plan_key=_tl)
                   if moe_w2_delta.base_files_enabled() else {})
+            # tensor parallel (moe_w2_ep): a rank only computes its own
+            # experts (e % W == rank), so the pinned store keeps only those
+            # rows (compact, expert e at row e // W): VQ2 TP2 pinned every
+            # expert on both ranks, 2 x 133 GiB (VQR2)
+            if (moe_w2_ep.active() and not kw and os.getenv(
+                    "VLLM_MOE_W2_BASE_EP_COMPACT", "1") == "1"):
+                kw = dict(owned=[e for e in range(E) if moe_w2_ep.local(e)])
             btier.add_layer_host_sections(
                 layer_key, (planes13, sc13), (planes2, sc2), **kw)
         _LAYERS[layer_key] = dict(
@@ -5061,6 +5068,7 @@ def _moe_w2_forward_timed(
     topk_ids: torch.Tensor,
     layer_key: int,
 ) -> torch.Tensor:
+    from vllm.model_executor.layers.quantization.utils import prefill_timers
     if _EXL3_BASE:
         return _exl3_forward(x, topk_weights, topk_ids, layer_key)
 
@@ -5260,8 +5268,16 @@ def _moe_w2_forward_timed(
             ens = (_SLICE_ENSURE_IDS[0] if _SLICE_ENSURE_IDS[0] is not None
                    else topk_ids)
             moe_w2_anchor.note(btier, layer_key, ens)
+            ens = ens.view(-1)
+            if moe_w2_ep.active() and _SLICE_ENSURE_IDS[0] is not None:
+                # the sliced chunk's ids are global (saved before the EP
+                # remap): keep this rank's own experts (VQR2: the base cache
+                # fetched the other rank's too, and a compact store has none)
+                w_, r_ = moe_w2_ep.ids()
+                ens = ens[(ens % w_) == r_]
             if not _FP4_FULL:
-                btier.ensure_resident(layer_key, ens.view(-1))
+                with prefill_timers.span("ensure_base"):
+                    btier.ensure_resident(layer_key, ens)
             if use_pf4 and _PREFILL_FP4_ENSURE:
                 # decode-class guarantee for the FP4 side too: fetch the
                 # chunk's routed set into the need-pool AFTER the base rows
@@ -5274,13 +5290,8 @@ def _moe_w2_forward_timed(
                                 "cache): eager chunk working sets fetched "
                                 "to both tiers (first call: layer %d, T=%d)",
                                 layer_key, T)
-                e4 = ens.view(-1)
-                if moe_w2_ep.active() and _SLICE_ENSURE_IDS[0] is not None:
-                    # the sliced chunk's ids are global (saved before the EP
-                    # remap); a compact FP4 store holds own experts only
-                    w_, r_ = moe_w2_ep.ids()
-                    e4 = e4[(e4 % w_) == r_]
-                tier.ensure_resident(layer_key, e4)
+                with prefill_timers.span("ensure_fp4"):
+                    tier.ensure_resident(layer_key, ens)
         if not prep_done:
             moe_w2_delta.mark_seen(btier.seen[layer_key],
                                    topk_ids.view(-1).long())

@@ -185,6 +185,8 @@ _POOL_HEAT_VERSION = "pool-heat-v1"
 # serve a different membership than the experiment declares.
 _STATIC_LIST = os.getenv("VLLM_MOE_W2_DELTA_STATIC", "")
 _FP4_FULL = os.getenv("VLLM_MOE_W2_FP4_FULL", "") != ""
+# full FP4: next-layer prefill prefetch on the FP4 tier (VLLM_MOE_W2_FP4_PREFILL_PREFETCH=0: off)
+_FP4_PF = os.getenv("VLLM_MOE_W2_FP4_PREFILL_PREFETCH", "1") == "1"
 # full FP4: the FP4 tier's manager promotions go through the DIRECT_ASYNC
 # path (planned on the host, issued stream-ordered at the next step start)
 # instead of a synchronous copy the runner's manager-idle safe-point waits
@@ -2219,7 +2221,12 @@ class DeltaTier:
         if self._pf is not None and self._pf[0] <= layer_key:
             self._pf_publish()
         n = self._ensure_now(layer_key, ids)
-        if (_PF_ROUTES > 0 and self._tag == "base" and not self._frozen
+        # full FP4: the FP4 tier's prefill fetch is the must-have one (the
+        # base is never read), so it gets the next-layer prefetch too
+        # (FP1129: MoE ~98% of a full FP4 prefill, copies not overlapped)
+        pf_tier = self._tag == "base" or (_FP4_FULL and _FP4_PF
+                                          and self._tag in ("fp4", "delta"))
+        if (_PF_ROUTES > 0 and pf_tier and not self._frozen
                 and self._pf is None and ids.numel() >= _PF_ROUTES
                 and self._lent is None):   # lent pool: one layer only
             self._pf_issue(layer_key)

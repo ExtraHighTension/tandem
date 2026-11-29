@@ -546,7 +546,8 @@ def arm(btier) -> None:
     if not _ON or _S.armed or btier is None:
         return
     try:
-        from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+        from vllm.model_executor.layers.quantization.utils import (
+            moe_w2_cubit, moe_w2_ep)
         keys = sorted(k for k, st in moe_w2_cubit._LAYERS.items()
                       if st.get("base"))
         if not keys:
@@ -573,6 +574,15 @@ def arm(btier) -> None:
         # cold experts always go to the CPU (it reads them from the files).
         cold = {}
         rmaps = []
+        # tensor parallel: compact own-expert rows (expert e at row e // W,
+        # -1 = another rank's expert); the CPU addresses them by row_div,
+        # the DIRECT share through the same row map as planes files
+        brm = (getattr(btier._store, "_rowmaps", None) or {}
+               if files is None and not _FULL else {})
+        compact = bool(brm) and all(k in brm for k in keys)
+        if brm and not compact:
+            raise RuntimeError("moe_w2 CPU: some base layers compact, some not")
+        W = moe_w2_ep.ids()[0] if compact else 1
         for k in keys:
             if files is not None:
                 p, rmap, fds = files(k)
@@ -580,6 +590,14 @@ def arm(btier) -> None:
                 rmaps.append(torch.from_numpy(rmap.astype("int32")))
             elif _FULL:
                 p = src.host_rows_ptr(k)
+            elif compact:
+                rm = brm[k]
+                if W < 2 or any(rm[e] != (e // W if e % W == moe_w2_ep.ids()[1]
+                                          else -1) for e in range(len(rm))):
+                    raise RuntimeError(f"layer {k}: compact rows are not the "
+                                       "e % W ownership layout")
+                rmaps.append(torch.tensor(rm, dtype=torch.int32))
+                p = btier.host_rows_ptr(k)
             else:
                 p = btier.direct_host_ptr(k)
             if not p:
@@ -602,7 +620,7 @@ def arm(btier) -> None:
         _S.cpu_rows = torch.zeros((n, _S.E), dtype=torch.int32,
                                   device=btier.dev)
         _S.rmap = (torch.stack(rmaps).to(btier.dev)
-                   if files is not None and _SPLIT else None)
+                   if (files is not None or compact) and _SPLIT else None)
         _S.key_idx = {k: i for i, k in enumerate(keys)}
         _S.first_key = keys[0]
         _S.H = H
@@ -659,6 +677,11 @@ def arm(btier) -> None:
             _S.hdr.data_ptr(), _S.glob.data_ptr(), _S.ids.data_ptr(),
             _S.w.data_ptr(), _S.msk.data_ptr(), _S.x.data_ptr(),
             _S.y.data_ptr(), cp)
+        if compact:
+            if _S.lib.w2e_row_div(_S.eng, W):
+                raise RuntimeError("w2e_row_div refused")
+            logger.info("moe_w2 CPU: compact own-expert base rows (expert e "
+                        "at row e / %d)", W)
         if cold:
             drop = int(getattr(btier._store, "drop", False))
             # I/O threads overlap the cold reads with the hot experts' compute

@@ -50,9 +50,9 @@
 #   CUBIT_DIR=<dir>       SM120 kernel cubins (VLLM_MOE_W2_CUBIT_DIR)
 #   RAM_GB=N              small-RAM box: pin only the N GiB of most-routed VQ experts,
 #                         read the rest from the package files (VLLM_TANDEM_RAM_GB)
-#   ENGRAM=files          read Engram rows from the package files on demand instead of
+#   ENGRAM=files          read Engram rows from the package (or checkpoint) files on demand instead of
 #                         pinning the tables (97 GiB) in RAM (VLLM_TANDEM_ENGRAM_FILES)
-#   SPEC_N=k              DSpark speculative decoding with the drafter in the package (mtp layers), k tokens;
+#   SPEC_N=k              DSpark speculative decoding with the drafter in the package (mtp layers), k tokens (0 = off);
 #                         verify steps must fit the decode graphs ((1+k)*NUM_SEQS <= STEP_T), so NUM_SEQS
 #                         defaults to 8/(1+k) (k=3: 2)
 #   STEP_T=N              largest decode step in tokens (seqs x (1+k)) the CUDA graphs cover; default 32 (up to 32
@@ -88,6 +88,7 @@
 #   VQ_BS=1|0             SM120 VQ modes: block-scaled VQ prefill GEMM + power-of-two activation scales (default 1)
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
+[ "${SPEC_N:-}" = 0 ] && unset SPEC_N   # SPEC_N=0 means no drafter (vLLM rejects num_speculative_tokens=0)
 MODEL=${MODEL:?set MODEL=<Tandem package dir> or the original checkpoint}
 [ -f "$MODEL/config.json" ] || { echo "$MODEL: no config.json" >&2; exit 2; }
 CKPT_ONLY=

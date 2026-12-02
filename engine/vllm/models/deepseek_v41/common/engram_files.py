@@ -90,8 +90,11 @@ def _table_file(model: str, name: str) -> tuple[str, int, list[int]]:
     with open(path, "rb") as f:
         n = struct.unpack("<Q", f.read(8))[0]
         meta = json.loads(f.read(n))[name]
-    if meta["dtype"] not in ("U8", "F8_E4M3"):
-        raise ValueError(f"{name}: dtype {meta['dtype']} (needs U8 / F8_E4M3)")
+    # rows: U8 (package, packed e2m1) or F8_E4M3 (original checkpoint); scales:
+    # UE8M0 bytes, stored as U8 (package) or F8_E8M0 (original checkpoint)
+    ok = ("U8", "F8_E8M0") if name.endswith(".scale") else ("U8", "F8_E4M3")
+    if meta["dtype"] not in ok:
+        raise ValueError(f"{name}: dtype {meta['dtype']} (needs {' / '.join(ok)})")
     return path, 8 + n + meta["data_offsets"][0], meta["shape"]
 
 

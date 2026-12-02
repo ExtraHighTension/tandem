@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.3.2
+# Tandem-vLLM 0.3.3
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -21,7 +21,10 @@ Three modes, from the same package download (full FP4 also needs the original ch
 Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`, because those cards default to
 VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.152).
 
-New in 0.3.2: faster prefill. A 92k-token prompt waits 14.3 s for its first token on one RTX PRO 6000 with VQ2
+New in 0.3.3 (fixes): `ENGRAM=files` works with the original checkpoint (about 160 GiB less RAM for
+checkpoint-only full FP4), and `SPEC_N=0` turns the drafter off instead of failing.
+
+0.3.2: faster prefill. A 92k-token prompt waits 14.3 s for its first token on one RTX PRO 6000 with VQ2
 (was 16.9 s), 9.7 s on two (was 11.6 s), and 23.4 s with full FP4 on two (was 24.7 s). Decode speed is unchanged.
 
 0.3.1 made full FP4 prefill 3× faster and VQ2 on two GPUs fit about 245 GiB of RAM.
@@ -171,7 +174,7 @@ tandem-serve MODEL=~/models/v41-1017 GPU=0,1 SPLIT=tp BASE_GB=73 RANK=~/models/v
 - `RANK=` (optional; one small file from the package repo, `fp4hot/ranking.tsv`) warm-starts the cache with the
   most-routed experts. Without it the cache starts empty and fills as it serves (the first minutes are slower).
 - With the package, Engram is the package's 4-bit tables (97 GiB, or `ENGRAM=files`); checkpoint only, Engram stays
-  FP8 from the checkpoint (189 GiB pinned).
+  FP8 from the checkpoint (189 GiB pinned, or `ENGRAM=files`).
 - Boot: about 13 minutes checkpoint-only on NVMe (less when the checkpoint is in the page cache).
 
 | 2× RTX PRO 6000 + EPYC 9534, one stream | decode tok/s (W1) | same-token KL |
@@ -199,7 +202,7 @@ Use it for the best quality at one to a few streams. Long prompts wait about twi
 | `SPLIT=ep\|tp` | two GPUs: each GPU owns whole experts (`ep`, default) or half of every expert (`tp`, full FP4 only, about 5% faster) |
 | `RANK=<file>` | checkpoint-only full FP4: the package's `fp4hot/ranking.tsv`, warm-starts the FP4 cache |
 | `ISOLATE=0/1` | several GPUs: vLLM's threads on 2 cores, the CPU experts on the rest (default 1 for full FP4) |
-| `SPEC_N=k` | DSpark speculative decoding with the package's drafter, k draft tokens. Pays off at 1–2 streams. |
+| `SPEC_N=k` | DSpark speculative decoding with the package's drafter, k draft tokens (unset or 0: off). Pays off at 1–2 streams, when the GPU sets the speed; on CPU-bound boxes it can cost speed. |
 | `STEP_T=` | largest decode step in tokens (streams × (1+k)). Default 32 without a drafter, 8 with one. |
 | `NUM_SEQS=` | concurrent streams; default `STEP_T/(1+k)` |
 | `CHUNK=` | prefill chunk in tokens: 16384 on 96 GB cards, 4096 on 48 GB cards, 8192 on 20–32 GB cards and 4096 on 16 GB cards (with `LEND`). A too-large CHUNK + BASE pair boots, then runs out of memory on the first long prompt: lower `BASE_GB` by 5. |
@@ -207,7 +210,7 @@ Use it for the best quality at one to a few streams. Long prompts wait about twi
 | `LINK=auto\|p2p\|shm` | two GPUs: NCCL path between the cards. `auto` (default) times both once per board and caches the pick in `~/.cache/tandem/link_probe.json`; on some boards the path through host memory is faster while experts upload. |
 | `KV_GB=`, `MAX_LEN=` | KV cache in GiB (default 4, about 140k tokens shared by all streams) and the per-request context length (default 32768; tested to 131072 with KV_GB=8). A longer `MAX_LEN` costs no VRAM. |
 | `RAM_GB=N` | pin only the N GiB of most-routed experts; read the rest from the package files |
-| `ENGRAM=files` | read Engram rows from the files instead of pinning 97 GiB of tables |
+| `ENGRAM=files` | read Engram rows from the files instead of pinning the tables (97 GiB package, 189 GiB checkpoint) |
 | `THINKING=0/1`, `REASONING_EFFORT=low/high/max` | chat template defaults |
 | `TOOLS=1/0` | tool calling and the separate `reasoning` field (DeepSeek-V4.1 parsers; default on) |
 | `IMAGES=N` | image inputs per prompt (default 0: the vision encoder is not loaded). Costs 1–1.5 GiB of VRAM; lower `BASE_GB` to match (5090 one-user: 11 instead of 12). |
@@ -249,12 +252,14 @@ Measured peak system memory use while serving (pinned buffers included):
 | full FP4, package + checkpoint | 376 GiB | 378 GiB |
 | full FP4, package + checkpoint, `ENGRAM=files` | | 281 GiB |
 | full FP4, checkpoint only | | 473 GiB |
+| full FP4, checkpoint only, `ENGRAM=files` | | 311 GiB |
 
 - `ENGRAM=files` saves about 98 GiB in every mode at no measured speed cost (VQ2 one GPU: 137 GiB; VQ2+FP4 K=32:
   160 GiB). Use it on a 256 GB box: without it VQ2 fills almost all of the RAM.
 - The FP4 hot set pins the package's FP4 expert store too (18–46 GiB more for K=32–64).
 - Checkpoint-only full FP4 keeps the checkpoint's FP8 Engram (189 GiB pinned against 97 GiB for the package's 4-bit
-  Engram), and `ENGRAM=files` needs the package.
+  Engram). With `ENGRAM=files` it reads the rows from the checkpoint instead: same decode speed and KL, prompts a
+  little slower (two GPUs, 92k tokens: 35.9 → 40.2 s to the first token).
 - Full FP4 needs a 384 GB+ box: package + checkpoint with `ENGRAM=files` (281 GiB on two GPUs).
 - Less RAM for VQ2: `RAM_GB=N` pins only the N GiB of most-routed experts and reads the rest from the package files
   (with read-ahead of the next layer's predicted experts); `ENGRAM=files` reads Engram rows from the files instead of
@@ -331,7 +336,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.3.2 |
+| model | status in 0.3.3 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -360,6 +365,14 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.3.3
+
+- `ENGRAM=files` with the original checkpoint (checkpoint-only full FP4): it failed at boot on the checkpoint's
+  `F8_E8M0` scale type. Two RTX PRO 6000: 473 → 311 GiB RAM, decode 104 tok/s and KL 0.0087 unchanged, 92k prompt
+  35.9 → 40.2 s to the first token.
+- `SPEC_N=0` means no drafter (it failed in vLLM's config check).
+- Thanks to ExtraHighTension for the report (issue #1).
 
 ## Changes in 0.3.2
 
@@ -459,7 +472,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.3.2
+## Not in 0.3.3
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Full FP4 with a helper GPU, and a partly pinned full FP4 for 256 GB boxes (planned).

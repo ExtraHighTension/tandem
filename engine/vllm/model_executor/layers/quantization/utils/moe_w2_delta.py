@@ -187,6 +187,19 @@ _STATIC_LIST = os.getenv("VLLM_MOE_W2_DELTA_STATIC", "")
 _FP4_FULL = os.getenv("VLLM_MOE_W2_FP4_FULL", "") != ""
 # full FP4: next-layer prefill prefetch on the FP4 tier (VLLM_MOE_W2_FP4_PREFILL_PREFETCH=0: off)
 _FP4_PF = os.getenv("VLLM_MOE_W2_FP4_PREFILL_PREFETCH", "1") == "1"
+# prefill staging ring (default on; VLLM_MOE_W2_PREFILL_STAGING=0: off): slots that a prefill
+# fetch fills for a MISS are tagged transient, and later prefill takes reuse
+# transient slots first, so a long prefill stops evicting the resident set
+# (PR1129: VQ2 1 GPU recopied ~300 of 384 experts per layer pass from churn;
+# the ring settles at about two layers' worth of misses). Big chunks only: on
+# short prefills the ring recycled the experts decode needs next (ST1130:
+# CPU pairs x2.3). Free-list slots become residents (CN1130: a cold pool's
+# first prefill made the whole pool transient). CN1130b, VQ2 1 GPU: copies
+# -29%, TTFT 4k / 31k / 92k 2.3 / 5.4 / 17.1 -> 1.6 / 5.1 / 15.8 s, decode same;
+# 92k is now near the kernel time (13.4 s, PR1130).
+_STAGE = os.getenv("VLLM_MOE_W2_PREFILL_STAGING", "1") == "1"
+# big-prefill residency counters, logged per 40 ensures (with the timers)
+_PF_STATS = os.getenv("VLLM_PREFILL_TIMERS", "0") == "1"
 # full FP4: the FP4 tier's manager promotions go through the DIRECT_ASYNC
 # path (planned on the host, issued stream-ordered at the next step start)
 # instead of a synchronous copy the runner's manager-idle safe-point waits
@@ -577,6 +590,11 @@ class DeltaTier:
         self._owner_tick = torch.zeros(n, dtype=torch.long)
         self._step_pin_mask = torch.zeros(n, dtype=torch.bool)
         self._layer_pin_mask = torch.zeros(n, dtype=torch.bool)
+        self._transient = torch.zeros(n, dtype=torch.bool)  # staging ring
+        self._in_pf = False
+        self._pfst = dict.fromkeys(
+            ("calls", "uniq", "hit", "pf", "fetch", "p_free", "p_trans",
+             "p_res", "o_free", "o_trans", "o_res"), 0)
         self._pf = None     # prefill next-layer prefetch: (layer, event, plan)
         self._n_pf = 0
 
@@ -1216,7 +1234,46 @@ class DeltaTier:
                           min_cold: int = 2,
                           admission_keys=None,
                           protect_hot: bool = False,
-                          defer_unmap: bool = False) -> list[int]:
+                          defer_unmap: bool = False,
+                          staging: bool = False) -> list[int]:
+        """Staging-ring wrapper: `staging=True` (prefill miss fetches) first
+        reuses transient slots (filled by earlier prefill misses) under the
+        hard exclusions only, and tags the slots it EVICTS for transient
+        (free-list slots become residents); any other take clears the tag
+        on its slots."""
+        nfree = len(self._free)
+        out = self._take_slots_inner(k, emergency, min_cold, admission_keys,
+                                     protect_hot, defer_unmap, staging)
+        if out:
+            ot = torch.tensor(out, dtype=torch.long)
+            if _PF_STATS:
+                ev = ot[min(nfree, len(out)):]
+                ntr = int(self._transient[ev].sum())
+                st = self._pfst
+                pre = "p_" if self._in_pf else "o_"
+                st[pre + "free"] += min(nfree, len(out))
+                st[pre + "trans"] += ntr
+                st[pre + "res"] += int(ev.numel()) - ntr
+            # free-list slots become plain residents (CN1130: on a cold pool
+            # the first long prefill tagged all 7593 free slots transient,
+            # so nothing was protected); only evicted slots join the ring
+            nf = min(nfree, len(out))
+            self._transient[ot[:nf]] = False
+            self._transient[ot[nf:]] = staging
+        return out
+
+    def _pfst_log(self) -> None:
+        st = self._pfst
+        logger.info(
+            "[%s] prefill residency (%d big ensures): uniq %d hit %d | "
+            "copied pf %d ensure %d | prefill victims free %d transient %d "
+            "resident %d | other takes free %d transient %d resident %d",
+            self._tag, st["calls"], st["uniq"], st["hit"], st["pf"],
+            st["fetch"], st["p_free"], st["p_trans"], st["p_res"],
+            st["o_free"], st["o_trans"], st["o_res"])
+
+    def _take_slots_inner(self, k, emergency, min_cold, admission_keys,
+                          protect_hot, defer_unmap, staging) -> list[int]:
         """Take up to k slots (lock held by caller): free list first, then ONE
         vectorized eviction pass over all slots. Replaces the old per-slot
         python scan per promotion — O(n_slots) per TAKEN slot — which at GLM
@@ -1347,6 +1404,10 @@ class DeltaTier:
         # layers vs an 11 GiB pool), and an all-blocked pass 2 silently
         # zeroes hundreds of experts per step (measured: corrupted math).
         passes = [blocked | ((self._tick - tk) < min_cold)]
+        if staging:
+            # pass 0: recycle the ring (synchronous prefill caller; the hard
+            # set keeps this layer's reads and in-flight prefetch slots)
+            passes.insert(0, hard | ~self._transient)
         if emergency:
             passes.append(blocked)
             passes.append(hard)
@@ -2255,8 +2316,15 @@ class DeltaTier:
             cand = [(li, e) for e in miss if rm is None or rm[e] >= 0]
             if not cand:
                 return
-            slots = self._take_slots_batch(len(cand), emergency=True,
-                                           protect_hot=False)
+            self._in_pf = True
+            try:
+                slots = self._take_slots_batch(len(cand), emergency=True,
+                                               protect_hot=False,
+                                               staging=_STAGE)
+            finally:
+                self._in_pf = False
+            if _PF_STATS:
+                self._pfst["pf"] += len(slots)
             plan = list(zip(cand[:len(slots)], slots))
             if not plan:
                 return
@@ -2312,6 +2380,7 @@ class DeltaTier:
             with self._lock:
                 for done, _slots in self._fills_inflight:
                     main.wait_event(done)
+        n_routes = ids.numel()   # before the dedup (staging gate)
         ids = ids.unique().long()
         mark_seen(self.seen[layer_key], ids.to(self.dev))
         # ONE DtoH for the whole call (perf, 2026-07-30): the profiler put
@@ -2338,6 +2407,14 @@ class DeltaTier:
                 self._owner_tick[hs] = self._tick
                 self._layer_pin_mask[hs] = True
             cand = [(layer_key, int(e)) for e in ids_cpu[~hit].tolist()]
+            big = _PF_STATS and n_routes >= _PF_ROUTES
+            if big:
+                st = self._pfst
+                st["calls"] += 1
+                st["uniq"] += int(ids_cpu.numel())
+                st["hit"] += int(hit.sum())
+                if st["calls"] % 40 == 0:
+                    self._pfst_log()
         if not cand:
             return 0
         # FETCH PATH ONLY: refresh the SOFT eviction-exclusion snapshot.
@@ -2373,8 +2450,16 @@ class DeltaTier:
             # KL 2.42 vs VQ base 0.149)
             base = self._tag == "base" or (
                 _FP4_FULL and self._tag in ("fp4", "delta"))
-            slots = self._take_slots_batch(len(cand), emergency=base,
-                                           protect_hot=not base)
+            self._in_pf = big
+            try:
+                slots = self._take_slots_batch(len(cand), emergency=base,
+                                               protect_hot=not base,
+                                               staging=(_STAGE and base and
+                                                        n_routes >= _PF_ROUTES))
+            finally:
+                self._in_pf = False
+            if big:
+                self._pfst["fetch"] += len(slots)
             plan = [((li, ei), slot) for (li, ei), slot in zip(cand, slots)]
             if not plan:
                 return 0

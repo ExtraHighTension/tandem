@@ -27,6 +27,7 @@ k32 c of the super-block (0-7) and row g + 8 r.
 """
 
 import ctypes
+import math
 import os
 
 import torch
@@ -352,6 +353,9 @@ def _launcher(fn, K, nb, wk, tier):
 # each output is one sequential k sum. SA64: the activation scale is constant
 # over each 64-k block (A groups of 64/128, the default), so the two k32
 # products fold as (p0 r0 + p1 r1) sa. Descriptors carry m <= MT valid rows.
+# The decoded fragments are stored in mma A-register order (a0, a1, a2, a3 =
+# rows 0-7 k0, rows 8-15 k0, rows 0-7 k16, rows 8-15 k16) so the LDS.128
+# lands in the operand quad as is (no MOV shuffles: +5% w13/w2, bit-identical).
 _SRC_SMEM = r"""
 __device__ __forceinline__ void cp16(void *s, const void *g) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((u32)__cvta_generic_to_shared(s)), "l"(g));
@@ -422,8 +426,8 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
         a[i >> 1][i & 1][0] = (u32)v ^ sgn4(sg);
         a[i >> 1][i & 1][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
       }
-      Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][0][1], a[0][1][0], a[0][1][1]);
-      Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][0][1], a[1][1][0], a[1][1][1]);
+      Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][1][0], a[0][0][1], a[0][1][1]);
+      Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][1][0], a[1][0][1], a[1][1][1]);
       if (lane < 16) {
         const u8 *s = st + SC + SA + SAS + j * 48;
         const int T = (int)s[lane] - 128;
@@ -491,8 +495,8 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
         for (int jj = 0; jj < JB; ++jj) {
           if (SA64) {
             float p0[4], p1[4];
-            mma(p0, f[jj][0].x, f[jj][0].z, f[jj][0].y, f[jj][0].w, b[0], b[1]);
-            mma(p1, f[jj][1].x, f[jj][1].z, f[jj][1].y, f[jj][1].w, b[2], b[3]);
+            mma(p0, f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, b[0], b[1]);
+            mma(p1, f[jj][1].x, f[jj][1].y, f[jj][1].z, f[jj][1].w, b[2], b[3]);
             acc[q][jj][0] = fmaf(fmaf(p1[0], r[jj][1][0], p0[0] * r[jj][0][0]), sa[0][0], acc[q][jj][0]);
             acc[q][jj][1] = fmaf(fmaf(p1[1], r[jj][1][0], p0[1] * r[jj][0][0]), sa[0][1], acc[q][jj][1]);
             acc[q][jj][2] = fmaf(fmaf(p1[2], r[jj][1][1], p0[2] * r[jj][0][1]), sa[0][0], acc[q][jj][2]);
@@ -501,7 +505,7 @@ __device__ __forceinline__ void wvqs(const u64 *descs, const u64 *tab) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
               float p[4];
-              mma(p, f[jj][h].x, f[jj][h].z, f[jj][h].y, f[jj][h].w, b[2 * h], b[2 * h + 1]);
+              mma(p, f[jj][h].x, f[jj][h].y, f[jj][h].z, f[jj][h].w, b[2 * h], b[2 * h + 1]);
               acc[q][jj][0] = fmaf(p[0], sa[h][0] * r[jj][h][0], acc[q][jj][0]);
               acc[q][jj][1] = fmaf(p[1], sa[h][1] * r[jj][h][0], acc[q][jj][1]);
               acc[q][jj][2] = fmaf(p[2], sa[h][0] * r[jj][h][1], acc[q][jj][2]);
@@ -611,6 +615,264 @@ def _launcher_smem(fn, K, nb, threads, sb):
     return launch
 
 
+# ---- prefill, block-scaled (tier "vqs", SM120a, VLLM_MOE_W2_VQ_BS=1) --------
+# mma.sync kind::mxf8f6f4 block_scale (ue8m0, one scale per 32 k for each
+# weight row and each token) applies the scales inside the tensor core, so the
+# mma accumulates over all of K in its own f32 registers: no per-32 FP32
+# rescale (6 FP32 ops per mma in wvqs, half the issue slots). Weight scale
+# 2^(h/2) = 2^floor(h/2) * (sqrt2 if h odd): the power of two is the mma row
+# scale, the sqrt2 lives in a second e4m3 table (entries P..2P-1, the packaged
+# e4m3 values times sqrt2, rounded once more). Activation scales must be powers
+# of two (VLLM_MOE_W2_A32_UE8M0=1): their exponent byte is the column scale.
+# Warp-specialized: warpgroups 0-1 (8 warps, setmaxnreg 48) cp.async + decode
+# into double-buffered fragments, warpgroups 2-3 (8 warps, 208) run the mma;
+# FULL/EMPTY named barriers per buffer, 4 cp.async stages (2 ahead).
+# RTX PRO 6000, 8k-token slice, routed skew: w13 346 -> 455 TFLOPS, w2 341 ->
+# 439 (vs wvqs with per-32 activation groups). Not bit-identical: the sqrt2
+# table rounding (~3% rms on the odd blocks' values, same size as the table's
+# own e4m3 rounding) and ue8m0 activation scales.
+_SRC_BS = r"""
+__device__ __forceinline__ void mmabs(float (&c)[4], u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1,
+                                      u32 sfa, u32 sfb, const int h) {
+  if (h == 0)
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0, 0}, {%11}, {0, 0};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  else
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {1, 0}, {%11}, {1, 0};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+
+
+__device__ __forceinline__ void nbar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+__device__ __forceinline__ void nbar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+
+template <int K, int NB, int MT, int WR, int WT, int P, int RP, int RC, int NWP>
+__device__ __forceinline__ void wvqw(const u64 *descs, const u64 *tab) {
+  constexpr int S = 4, NW = WR * WT, NTH = 32 * (NW + NWP), NTP = 32 * NWP;
+  constexpr int KB = K / 64, G = K / 32, BB = 256;
+  constexpr int JB = NB / WR, NTW = MT / 8 / WT, AST = 64;
+  constexpr int SC = NB * BB, SA = MT * AST, SAS = MT * 8, SW = NB * 48;
+  constexpr int SS = SC + SA + SAS + SW;
+  extern __shared__ __align__(16) u8 sm[];
+  u64 *C = (u64 *)sm;
+  uint4 *Wd = (uint4 *)(sm + P * 16);
+  u32 *Rs = (u32 *)(sm + P * 16 + 2 * NB * 64 * 16);
+  u8 *St = sm + P * 16 + 2 * NB * 64 * 16 + 2 * NB * 16 * 4;
+  const u64 *d = descs + blockIdx.y * 6;
+  const int m = (int)d[5];
+  if (m <= 0) return;
+  const u8 *A = (const u8 *)d[0];
+  const float *AS = (const float *)d[1];
+  const u8 *W = (const u8 *)d[2];
+  const u8 *WS = (const u8 *)d[3];
+  u16 *Cout = (u16 *)d[4];
+  const int n_rows = gridDim.x * NB * 16;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int gid = lane >> 2, tid = lane & 3;
+  const int nb0 = blockIdx.x * NB;
+  for (int i = threadIdx.x; i < 2 * P; i += NTH) C[i] = tab[i];
+  __syncthreads();
+  if (warp < NWP) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(RP));
+    const int pt = threadIdx.x;
+    auto issue = [&](int kb) {
+      u8 *st = St + (kb % S) * SS;
+      for (int i = pt; i < NB * 16; i += NTP) {
+        const int j = i >> 4, c = i & 15;
+        cp16(st + j * BB + c * 16, W + ((size_t)(nb0 + j) * KB + kb) * BB + c * 16);
+      }
+      for (int i = pt; i < MT * 4; i += NTP) {
+        const int t = i >> 2, c = i & 3;
+        if (t < m) cp16(st + SC + t * AST + ((c ^ (t & 2)) * 16), A + (size_t)t * K + kb * 64 + c * 16);
+      }
+      for (int t = pt; t < MT; t += NTP)
+        if (t < m) cp8(st + SC + SA + t * 8, AS + (size_t)t * G + kb * 2);
+      for (int i = pt; i < NB * 3; i += NTP) {
+        const int j = i / 3, c = i % 3;
+        cp16(st + SC + SA + SAS + j * 48 + c * 16,
+             WS + ((size_t)(nb0 + j) * (K / 256) + (kb >> 2)) * 48 + c * 16);
+      }
+    };
+    issue(0); cp_commit();
+    if (1 < KB) issue(1);
+    cp_commit();
+    for (int kb = 0; kb < KB; ++kb) {
+      const int buf = kb & 1;
+      if (kb >= 2) nbar_sync(3 + buf, NTH);            // EMPTY[buf]: mma warps done with kb-2
+      if (kb + 2 < KB) issue(kb + 2);
+      cp_commit();
+      cp_wait<2>();
+      nbar_sync(5, NTP);                                // stage kb landed for every producer thread
+      const u8 *st = St + (kb % S) * SS;
+#pragma unroll
+      for (int j = warp; j < NB; j += NWP) {
+        const uint2 w = *(const uint2 *)(st + j * BB + lane * 8);
+        const u8 *s = st + SC + SA + SAS + j * 48;
+        const int T0 = (int)s[gid] - 128, T1 = (int)s[gid + 8] - 128;
+        const u32 js = *((const u32 *)(s + 16) + gid);
+        u32 a[2][2][2];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int h = i >> 1, t = i & 1, c = (kb & 3) * 2 + h;
+          const int hv = (t ? T1 : T0) - (int)((js >> (2 * (2 * c + t))) & 3u);
+          const u32 code = ((i < 2 ? w.x : w.y) >> (16 * (i & 1))) & 0xffffu;
+          u32 sg = code & 0x7fu;
+          sg |= (__popc(sg) & 1u) << 7;
+          const u64 v = C[(code >> 7) + (hv & 1) * P];
+          a[h][t][0] = (u32)v ^ sgn4(sg);
+          a[h][t][1] = (u32)(v >> 32) ^ sgn4(sg >> 4);
+        }
+        Wd[((buf * NB + j) * 2 + 0) * 32 + lane] = make_uint4(a[0][0][0], a[0][1][0], a[0][0][1], a[0][1][1]);
+        Wd[((buf * NB + j) * 2 + 1) * 32 + lane] = make_uint4(a[1][0][0], a[1][1][0], a[1][0][1], a[1][1][1]);
+        if (lane < 16) {
+          const int T = (int)s[lane] - 128;
+          const u32 jw = *((const u32 *)(s + 16) + (lane & 7));
+          const int r = lane >> 3;
+          u32 e = 0;
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int c = (kb & 3) * 2 + h;
+            const int hv = T - (int)((jw >> (2 * (2 * c + r))) & 3u);
+            e |= (u32)((hv >> 1) + 127) << (8 * h);
+          }
+          Rs[(buf * NB + j) * 16 + lane] = e;
+        }
+      }
+      nbar_arrive(1 + buf, NTH);                        // FULL[buf]
+    }
+    return;
+  }
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(RC));
+  const int cw = warp - NWP;
+  const int wr = cw % WR, wt = cw / WR;
+  const int live = min(NTW, max(0, (m - 8 * wt * NTW + 7) / 8));
+  float acc[NTW][JB][4];
+#pragma unroll
+  for (int q = 0; q < NTW; ++q)
+#pragma unroll
+    for (int j = 0; j < JB; ++j) acc[q][j][0] = acc[q][j][1] = acc[q][j][2] = acc[q][j][3] = 0.f;
+  for (int kb = 0; kb < KB; ++kb) {
+    const int buf = kb & 1;
+    nbar_sync(1 + buf, NTH);                            // FULL[buf]
+    if (live > 0) {
+      const u8 *st = St + (kb % S) * SS;
+      uint4 f[JB][2];
+      u32 sfa[JB];
+#pragma unroll
+      for (int jj = 0; jj < JB; ++jj) {
+        const int j = wr * JB + jj;
+        f[jj][0] = Wd[((buf * NB + j) * 2 + 0) * 32 + lane];
+        f[jj][1] = Wd[((buf * NB + j) * 2 + 1) * 32 + lane];
+        sfa[jj] = Rs[(buf * NB + j) * 16 + (lane & 1) * 8 + gid];
+      }
+#pragma unroll
+      for (int q = 0; q < NTW; ++q) {
+        if (q >= live) break;
+        const int n = wt * NTW + q;
+        const int row = 8 * n + gid;
+        const u8 *a = st + SC + row * AST + (tid & 1) * 8;
+        const uint2 sp = *(const uint2 *)(st + SC + SA + row * 8);
+        const u32 sfb = ((sp.x >> 23) & 0xffu) | (((sp.y >> 23) & 0xffu) << 8);
+        u32 b[4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint2 x = *(const uint2 *)(a + (((2 * h + (tid >> 1)) ^ (row & 2)) * 16));
+          b[2 * h] = x.x;
+          b[2 * h + 1] = x.y;
+        }
+#pragma unroll
+        for (int jj = 0; jj < JB; ++jj) {
+          mmabs(acc[q][jj], f[jj][0].x, f[jj][0].y, f[jj][0].z, f[jj][0].w, b[0], b[1], sfa[jj], sfb, 0);
+          mmabs(acc[q][jj], f[jj][1].x, f[jj][1].y, f[jj][1].z, f[jj][1].w, b[2], b[3], sfa[jj], sfb, 1);
+        }
+      }
+    }
+    if (kb + 2 < KB) nbar_arrive(3 + buf, NTH);         // EMPTY[buf]
+  }
+#pragma unroll
+  for (int q = 0; q < NTW; ++q) {
+    const int n = wt * NTW + q;
+    const int t0 = 8 * n + tid * 2, t1 = t0 + 1;
+#pragma unroll
+    for (int jj = 0; jj < JB; ++jj) {
+      const int row = (nb0 + wr * JB + jj) * 16 + gid;
+      if (t0 < m) {
+        Cout[(size_t)t0 * n_rows + row] = bf16(acc[q][jj][0]);
+        Cout[(size_t)t0 * n_rows + row + 8] = bf16(acc[q][jj][2]);
+      }
+      if (t1 < m) {
+        Cout[(size_t)t1 * n_rows + row] = bf16(acc[q][jj][1]);
+        Cout[(size_t)t1 * n_rows + row + 8] = bf16(acc[q][jj][3]);
+      }
+    }
+  }
+}
+"""
+
+_ENTRY_BS = r"""
+extern "C" __global__ void __launch_bounds__({threads}, 1)
+{name}(const u64 *descs, const u64 *tab) {{ wvqw<{K}, {NB}, {MT}, {WR}, {WT}, {P}, {RP}, {RC}, {NWP}>(descs, tab); }}
+"""
+
+
+def smem_bytes_bs(nb, mt, P=512):
+    return (P * 16 + 2 * nb * 64 * 16 + 2 * nb * 16 * 4
+            + 4 * (nb * 256 + mt * 64 + mt * 8 + nb * 48))
+
+
+def bs_supported() -> bool:
+    return torch.cuda.get_device_capability()[0] == 12
+
+
+def make_launchers_bs(ks, P=512, cfg=None, nwp=8) -> dict:
+    """{("vqs", K): fn}: the block-scaled warp-specialized prefill kernel
+    (SM120a). Same descriptors as make_launchers_smem (m <= MT rows); the
+    table is table2_e4m3(...) [2P, 8]; activation scales powers of two."""
+    from vllm.model_executor.layers.quantization.utils import moe_w2_cubit
+    nb, mt, wr, wt, _ = cfg or SMEM_CFG
+    assert nb % wr == 0 and mt % (8 * wt) == 0 and nwp in (4, 8)
+    rp, rc = (40, 232) if nwp == 4 else (48, 208)
+    torch.zeros(1, device="cuda")
+    src = moe_w2_mma._SRC + _SRC + _SRC_SMEM + _SRC_BS
+    threads = 32 * (wr * wt + nwp)
+    names = {}
+    for k in ks:
+        if k % 256:
+            continue
+        name = f"moe_vqw_p{P}_k{k}_nb{nb}_mt{mt}_wr{wr}_wt{wt}_p{nwp}"
+        names[("vqs", k)] = name
+        src += _ENTRY_BS.format(threads=threads, name=name, K=k, NB=nb, MT=mt,
+                                WR=wr, WT=wt, P=P, RP=rp, RC=rc, NWP=nwp)
+    img = moe_w2_mma._compile(src, "sm_120a")
+    cu = moe_w2_cubit._driver()
+    mod = ctypes.c_void_p()
+    moe_w2_cubit._ck(cu.cuModuleLoadData(ctypes.byref(mod), img),
+                     "cuModuleLoadData moe_w2_vq bs")
+    moe_w2_mma._modules.append((mod, img))
+    sb = smem_bytes_bs(nb, mt, P)
+    fns = {}
+    for key, name in names.items():
+        fn = ctypes.c_void_p()
+        moe_w2_cubit._ck(cu.cuModuleGetFunction(ctypes.byref(fn), mod,
+                                                name.encode()),
+                         f"cuModuleGetFunction {name}")
+        moe_w2_cubit._ck(cu.cuFuncSetAttribute(fn, 8, sb), f"smem {name}")
+        fns[key] = _launcher_smem(fn, key[1], nb, threads, sb)
+        fns[key].dot, fns[key].mt, fns[key].sa64, fns[key].bs = "e4m3bs", mt, False, True
+    return fns
+
+
+def table2_e4m3(t: torch.Tensor) -> torch.Tensor:
+    """e4m3 table uint8 [P, 8] -> [2P, 8]: itself, then e4m3(value * sqrt2)."""
+    c = t.view(torch.float8_e4m3fn).float()
+    return torch.cat((c, c * math.sqrt(2))).to(torch.float8_e4m3fn).view(
+        torch.uint8).contiguous()
+
+
 def table_e4m3(C: torch.Tensor) -> torch.Tensor:
     """float [P, 8] (e2m1 units) -> uint8 [P, 8] e4m3 bytes."""
     return C.float().to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
@@ -661,7 +923,23 @@ def ref_weight(idx, sg, s, q, C):
     return v.view(N, -1) * torch.exp2(e).repeat_interleave(32, 1)
 
 
-def op_case(N, K, m, P, gen, dev="cuda", ag=32):
+def ref_weight_bs(idx, sg, s, q, C):
+    """bf16-free [N, K] reference of the block-scaled decode: odd half-octave
+    blocks take e4m3(e4m3(C) * sqrt2) * 2^floor(h/2)."""
+    Ce = C.float().to(torch.float8_e4m3fn).float()
+    Co = (Ce * math.sqrt(2)).to(torch.float8_e4m3fn).float()
+    bits = torch.tensor([1 << j for j in range(8)], dtype=torch.int32, device=idx.device)
+    sgb = (sg.int()[..., None] & bits) != 0
+    sgb[..., 7] = sgb[..., :7].sum(-1) % 2 == 1
+    N = idx.shape[0]
+    H = 2 * (s.int() - 127) + (q.int() // 2 if q is not None else 0)
+    odd = (H.repeat_interleave(4, 1) & 1).bool()
+    v = torch.where(odd[..., None], Co[idx.long()], Ce[idx.long()]) * (1 - 2 * sgb.float())
+    e = torch.div(H, 2, rounding_mode="floor").float()
+    return v.view(N, -1) * torch.exp2(e).repeat_interleave(32, 1)
+
+
+def op_case(N, K, m, P, gen, dev="cuda", ag=32, bs=False):
     """Random codes in the super-block format, e4m3 activations with per-32
     scales -> (desc, buffers, f32 reference [m, N], e4m3 table)."""
     K8, G = K // 8, K // 32
@@ -677,14 +955,15 @@ def op_case(N, K, m, P, gen, dev="cuda", ag=32):
     a = (torch.randn(m, K, generator=gen).to(dev) * 2).to(torch.float8_e4m3fn)
     a_s = torch.exp2(torch.randint(-4, 4, (m, K // ag), generator=gen).float()).to(dev)
     a_s = a_s.repeat_interleave(ag // 32, 1).contiguous()
-    W = ref_weight(idx, sg, s, q, C)
+    W = (ref_weight_bs if bs else ref_weight)(idx, sg, s, q, C)
     ref = (a.float() * a_s.repeat_interleave(32, 1)) @ W.t()
     plane, sp = pack_vq(idx, sg, s, q)
     out = torch.zeros(m, N, dtype=torch.bfloat16, device=dev)
     desc = torch.tensor([a.data_ptr(), a_s.data_ptr(), plane.data_ptr(),
                          sp.data_ptr(), out.data_ptr(), m],
                         dtype=torch.int64, device=dev)
-    return desc, (a, a_s, plane, sp, out, C), ref, table_e4m3(C)
+    tab = table_e4m3(C)
+    return desc, (a, a_s, plane, sp, out, C), ref, (table2_e4m3(tab) if bs else tab)
 
 
 _GATE = 5e-3
@@ -701,7 +980,8 @@ def self_test(fns: dict, P: int = 512, n_rows: int = 256) -> dict:
               "vqs": (5, 77, getattr(fn, "mt", 128))}.get(tier, (17, 32))
         ag = 64 if getattr(fn, "sa64", False) else 32
         for m in ms:
-            desc, bufs, ref, tab = op_case(rows, K, m, P, gen, ag=ag)
+            desc, bufs, ref, tab = op_case(rows, K, m, P, gen, ag=ag,
+                                           bs=getattr(fn, "bs", False))
             fn(desc, tab, rows, 1)
             torch.cuda.synchronize()
             rel = float((bufs[4].float() - ref).norm() / ref.norm())

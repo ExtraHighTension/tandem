@@ -73,3 +73,6 @@ vllm/v1/outputs.py
 vllm/v1/worker/gpu/model_runner.py
 vllm/v1/worker/gpu_model_runner.py
 vllm/v1/worker/gpu_worker.py
+vllm/distributed/device_communicators/cuda_communicator.py
+vllm/distributed/device_communicators/tandem_car.py
+vllm/model_executor/layers/fused_moe/runner/moe_runner.py

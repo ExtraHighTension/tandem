@@ -83,6 +83,9 @@
 #                         allowed; 403 otherwise). Not a firewall: the connection is accepted first
 #   PANEL=1               status page at http://<host>:<port>/tandem/ (counters only; with an API key
 #                         open /tandem/#key=<key>); combine with ALLOW= beyond this machine
+#   CAR=1|0               2 GPUs: int8-compressed prefill all-reduce (default 1)
+#   AR_OVERLAP=1|0        several GPUs: overlap each prefill MoE slice's all-reduce with the next (default 1)
+#   VQ_BS=1|0             SM120 VQ modes: block-scaled VQ prefill GEMM + power-of-two activation scales (default 1)
 # Extra arguments go to `vllm serve`.
 set -euo pipefail
 MODEL=${MODEL:?set MODEL=<Tandem package dir> or the original checkpoint}
@@ -246,8 +249,23 @@ if [ "$LEND" != off ]; then
   CHUNK=${CHUNK:-$([ "${GPU_MIB:-0}" -ge 20000 ] && echo 8192 || echo 4096)}
 fi
 CHUNK=${CHUNK:-$([ "${GPU_MIB:-0}" -ge 90000 ] && echo 16384 || echo 4096)}
-# SM89 (Ada): vLLM ranks Marlin weight-only FP8 first there; it repacks wo_a and breaks the o_proj bmm (RB2)
 GPU_CC=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader -i "${GPU:-0}" 2>/dev/null | head -1 || true)
+# SM120 VQ modes: block-scaled VQ prefill GEMM (power-of-two scales inside the mma) and power-of-two activation
+# scales: 1x PRO 6000 VQ2 92k prompt 16.0 -> 14.4 s, KL 0.150 -> 0.152. VQ_BS=0 opts out
+if [ -z "${FULL_FP4:-}" ] && [ "${GPU_CC%%.*}" = 12 ] && [ "${VQ_BS:-1}" = 1 ]; then
+  export VLLM_MOE_W2_VQ_BS=${VLLM_MOE_W2_VQ_BS:-1} VLLM_MOE_W2_A32_UE8M0=${VLLM_MOE_W2_A32_UE8M0:-1}
+fi
+# several GPUs: each prefill MoE slice's all-reduce overlaps the next slice (same results; 2x PRO 6000 VQ2 92k
+# 10.4 -> 10.0 s). AR_OVERLAP=0 opts out
+if [ "${NGPU:-1}" -gt 1 ] && [ "${AR_OVERLAP:-1}" = 1 ]; then
+  export VLLM_MOE_W2_AR_OVERLAP=${VLLM_MOE_W2_AR_OVERLAP:-1}
+fi
+# 2 GPUs: prefill all-reduces exchange int8 partials (per-64 scales, about half the link bytes; 2x PRO 6000 VQ2 92k
+# 10.0 -> 9.7 s, KL unchanged; full FP4 24.3 -> 23.9 s with the overlap). CAR=0 opts out (bf16 NCCL)
+if [ "${NGPU:-1}" = 2 ] && [ "${CAR:-1}" = 1 ]; then
+  export VLLM_TANDEM_CAR=${VLLM_TANDEM_CAR:-int8}
+fi
+# SM89 (Ada): vLLM ranks Marlin weight-only FP8 first there; it repacks wo_a and breaks the o_proj bmm (RB2)
 [ "$GPU_CC" = 8.9 ] && export VLLM_DISABLED_KERNELS=${VLLM_DISABLED_KERNELS:-MarlinFP8ScaledMMLinearKernel,HummingFP8ScaledMMLinearKernel}
 export VLLM_MOE_W2_PREFILL_T=$STEP_T VLLM_MOE_W2_GATE=0
 export VLLM_MOE_W2_STABLE_TOPK=1 VLLM_MOE_W2_ZERO_NULL_BLOCK=1

@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.3.1
+# Tandem-vLLM 0.3.2
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -14,18 +14,17 @@ Three modes, from the same package download (full FP4 also needs the original ch
 
 | mode | for | how | quality vs the original FP4 model |
 |---|---|---|---|
-| VQ2 | speed (default on cards under 64 GB) | `FP4_TOP=0` | same-token KL 0.150, top-1 agreement 0.877 |
+| VQ2 | speed (default on cards under 64 GB) | `FP4_TOP=0` | same-token KL 0.152, top-1 agreement 0.874–0.877 (0.150 below SM120 or with `VQ_BS=0`) |
 | VQ2+FP4 | balance (default on 64 GB+ cards) | `FP4_TOP` unset: the launcher keeps up to 32 most-routed experts per layer in original FP4 (`FP4_TOP=K` for any K up to 64) | KL 0.121 at K=32, 0.110 at K=52 (top-1 0.903; GPQA +3.4 points pooled, p = 0.006) |
 | full FP4 | precision (native quality) | `FULL_FP4=<original checkpoint>`, or `MODEL=<original checkpoint>` alone | KL 0.009 |
 
 Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`, because those cards default to
-VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.150).
+VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.152).
 
-New in 0.3.1:
-- full FP4 prefills 3× faster: a 92k-token prompt waits 25 s for its first token on two RTX PRO 6000 (was 74 s);
-- VQ2 on two GPUs pins about 245 GiB of RAM instead of 378 (a 256 GB box with `ENGRAM=files`), and prefills 92k
-  tokens in 11.6 s (was 17.7).
+New in 0.3.2: faster prefill. A 92k-token prompt waits 14.3 s for its first token on one RTX PRO 6000 with VQ2
+(was 16.9 s), 9.7 s on two (was 11.6 s), and 23.4 s with full FP4 on two (was 24.7 s). Decode speed is unchanged.
 
+0.3.1 made full FP4 prefill 3× faster and VQ2 on two GPUs fit about 245 GiB of RAM.
 0.3.0 added [full FP4](#full-fp4-native-quality) at native quality (KL 0.009, 103 decode tok/s at one stream on two
 RTX PRO 6000, also straight from the original checkpoint), VQ2+FP4 (K=32) as the default on 64 GB+ cards, and faster
 VQ2 decode.
@@ -155,7 +154,7 @@ that is pinning the experts in RAM.
 ## Full FP4 (native quality)
 
 Every routed expert in its original FP4 weights: a GPU cache of FP4 experts, misses computed by the CPU in FP4.
-Same-token KL to the reference about 0.009 (VQ2 0.150). Slower than VQ2 (FP4 moves twice the bytes) and it needs
+Same-token KL to the reference about 0.009 (VQ2 0.152). Slower than VQ2 (FP4 moves twice the bytes) and it needs
 much more RAM (see [RAM per box](#ram-per-box)). Download the original checkpoint too
 (`hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir ~/models/v41-1017`).
 
@@ -177,7 +176,7 @@ tandem-serve MODEL=~/models/v41-1017 GPU=0,1 SPLIT=tp BASE_GB=73 RANK=~/models/v
 
 | 2× RTX PRO 6000 + EPYC 9534, one stream | decode tok/s (W1) | same-token KL |
 |---|---|---|
-| VQ2 (`FP4_TOP=0`) | 124 | 0.150 |
+| VQ2 (`FP4_TOP=0`) | 124 | 0.152 |
 | full FP4, package + checkpoint, `SPLIT=tp` | 102–104 | 0.0093 |
 | full FP4, checkpoint only, `SPLIT=tp` | 104 | 0.0087 |
 | full FP4, checkpoint only, `SPLIT=ep` | 97 | |
@@ -187,7 +186,7 @@ few percent below the first minutes (here about 103 fresh, 99–100 after severa
 several GPUs the launcher pins the CPU experts away from vLLM's threads (`ISOLATE=1`, 16 workers per GPU; `ISOLATE=0`
 to opt out). Full FP4 does not batch well: more streams mostly add CPU work (see [Speed by streams](#speed-by-streams)).
 Use it for the best quality at one to a few streams. Long prompts wait about twice as long as with VQ2 (92k tokens:
-25 s on two GPUs against 11.6 s; see [Prefill](#prefill-time-to-the-first-token)).
+23 s on two GPUs against 9.7 s; see [Prefill](#prefill-time-to-the-first-token)).
 
 ## Settings
 
@@ -214,6 +213,8 @@ Use it for the best quality at one to a few streams. Long prompts wait about twi
 | `IMAGES=N` | image inputs per prompt (default 0: the vision encoder is not loaded). Costs 1–1.5 GiB of VRAM; lower `BASE_GB` to match (5090 one-user: 11 instead of 12). |
 | `GPU=`, `PORT=`, `HOST=`, `ALLOW=cidr,...`, `PANEL=1` | device(s) (`GPU=0,1`: tensor parallel), network, client allowlist, status page at `/tandem/` |
 | `HELPER_GPU=`, `HELPER_GB=` | helper GPU and its expert cache in GiB (default 20); see [Two GPUs](#two-gpus) |
+| `CAR=1/0`, `AR_OVERLAP=1/0` | two GPUs, prefill: the GPUs exchange int8 partial sums instead of bf16 (about half the bytes; `CAR`), and each MoE slice's exchange overlaps the next slice (`AR_OVERLAP`, same results). Both default on |
+| `VQ_BS=1/0` | SM120 VQ modes: block-scaled VQ prefill kernel with power-of-two activation scales (default 1; `VQ_BS=0` gives the 0.3.1 kernel, KL 0.150 instead of 0.152) |
 
 ## Measured
 
@@ -297,7 +298,7 @@ Quality (thinking low, greedy). Reference: the original FP4 model on stock vLLM 
 
 | test | original FP4 (reference) | full FP4 | VQ2+FP4, K=52 | VQ2+FP4, K=32 | VQ2 |
 |---|---|---|---|---|---|
-| same-token KL to the reference (8,505 positions) | 0 | 0.0075–0.0093 | 0.110 | 0.120 | 0.150 |
+| same-token KL to the reference (8,505 positions) | 0 | 0.0075–0.0093 | 0.110 | 0.120–0.121 | 0.150 (0.152 on SM120 since 0.3.2) |
 | GSM8K-200 | 192 | not run | 194 | not run | 192 |
 | GPQA-diamond 198 | 161 (81.3%) | not run | 152 (76.8%) | not run | 145 (73.2%) |
 | passkey retrieval, 8k / 32k / 94k tokens × 3 depths | 9/9 | not run | 9/9 | not run | 9/9 |
@@ -312,11 +313,11 @@ RTX PRO 6000 96 GB + EPYC 9534, one prompt, nothing else running:
 
 | mode | 4k tokens | 31k | 92k |
 |---|---|---|---|
-| VQ2, 1 GPU | 2.4 s | 5.3 s | 16.9 s (5,500 tok/s) |
-| VQ2+FP4, K=32, 1 GPU (default) | 2.5 s | 7.5 s | 23.1 s |
-| VQ2, 2 GPUs | 1.2 s | 3.8 s | 11.6 s |
-| full FP4, 2 GPUs (`SPLIT=tp`) | 2.4 s | 8.0 s | 24.7 s |
-| full FP4, 1 GPU | 4.9 s | 13.3 s | 41.1 s |
+| VQ2, 1 GPU | 1.5 s | 4.7 s | 14.3 s (6,450 tok/s) |
+| VQ2+FP4, K=32, 1 GPU (default) | 2.3 s | 7.3 s | 22.1 s |
+| VQ2, 2 GPUs | 0.5 s | 3.1 s | 9.7 s |
+| full FP4, 2 GPUs (`SPLIT=tp`) | 1.8 s | 7.7 s | 23.4 s |
+| full FP4, 1 GPU | 4.4 s | 13.1 s | 39.8 s |
 
 Full FP4 prefills about 2× slower than VQ2: every expert a prompt chunk uses is loaded on the GPU in FP4, twice VQ2's
 bytes (0.3.0: 4–8× slower). Smaller cards, VQ2: one RTX 4090
@@ -330,7 +331,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.3.1 |
+| model | status in 0.3.2 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -343,7 +344,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 ## Built on
 
 - **[vLLM](https://github.com/vllm-project/vllm)** 0.31.0 (Apache-2.0): the serving engine. Tandem installs the
-  stock wheel and replaces 75 of its files.
+  stock wheel and replaces 78 of its files.
 - **[vLLM-Moet](https://github.com/kacper-daftcode/vLLM-Moet)** (Apache-2.0): the expert-offload engine Tandem is a fork of: the
   2-bit expert planes and SM120 kernels, the GPU expert cache with exact miss replay, the FP4 tier and its
   confidence gate (available here, off by default for V4.1).
@@ -355,8 +356,24 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   our small-batch MXFP8 GEMV (one MMA per 32-value block, K split across warps) and for the CPU expert prefetch
   (streaming the next experts into the CPU caches between jobs). Our implementations are our own and cover SM89/SM120
   (GEMV) and AVX-512/AVX2 (CPU).
+- **[CUTLASS](https://github.com/NVIDIA/cutlass)** (BSD-3-Clause): the register layout of the per-block scales for
+  SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.3.2
+
+- Faster VQ prefill kernel on SM120 (RTX 50xx, RTX PRO 6000): the expert GEMM applies the weight and activation
+  scales inside the tensor-core instruction (block-scaled MMA), with separate warps decoding the 2-bit codes and
+  doing the math (+31% kernel throughput). Activation scales become powers of two: same-token KL 0.150 → 0.152.
+  `VQ_BS=0` restores the 0.3.1 kernel.
+- Two GPUs: prefill partial sums are exchanged as int8 with per-64 scales instead of bf16 (`CAR`, KL unchanged),
+  and each MoE slice's exchange runs while the next slice computes (`AR_OVERLAP`, same results).
+- Prefill copies about 30% fewer experts to the GPU: missed experts stream through their own slots instead of
+  evicting cached ones.
+- 92k-token prompt, time to the first token: VQ2 one RTX PRO 6000 16.9 → 14.3 s, two 11.6 → 9.7 s; VQ2+FP4 K=32
+  one GPU 23.1 → 22.1 s; full FP4 two GPUs 24.7 → 23.4 s, one 41.1 → 39.8 s. Two RTX A6000: 31k prompt 81.9 →
+  79.3 s. Decode unchanged (one stream: 91 / 124 tok/s VQ2 on one / two GPUs, 82 K=32, 107 full FP4 on two).
 
 ## Changes in 0.3.1
 
@@ -442,7 +459,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.3.1
+## Not in 0.3.2
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Full FP4 with a helper GPU, and a partly pinned full FP4 for 256 GB boxes (planned).

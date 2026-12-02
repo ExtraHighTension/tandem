@@ -63,6 +63,12 @@ assert _VQ_PREFILL_MB in (16, 32), "VLLM_MOE_W2_VQ_PREFILL_MB: 16 or 32"
 # consecutive pairs of one expert into one descriptor with the true row
 # count (the folded pairs get m=0). Off, or f16-dot GPUs: vqmc8.
 _VQ_SMEM = os.getenv("VLLM_MOE_W2_VQ_SMEM", "1") == "1"
+# VLLM_MOE_W2_VQ_BS=1 (SM120, needs VLLM_MOE_W2_A32_UE8M0=1): the smem prefill
+# GEMMs run the block-scaled warp-specialized kernel (moe_w2_vq
+# make_launchers_bs): ue8m0 scales inside the mma, sqrt2 table for odd
+# half-octave blocks. +30% prefill GEMM; not bit-identical (see moe_w2_vq).
+_VQ_BS = os.getenv("VLLM_MOE_W2_VQ_BS", "0") == "1"
+_vq_table2: torch.Tensor | None = None
 _vqs_meta = {}           # {"rows": n_rows multiple, "mt": tokens per CTA}
 _NTHR = 256                     # NWARP=8 (K>=1024)
 
@@ -598,7 +604,7 @@ def _install_vq(ks) -> None:
     (slots with their own UE8M0 scales, staged from the checkpoint by
     _stage_fp4_static); the CPU experts decode the vector codes
     (moe_w2_cpu.w2e_vq)."""
-    global _vq_table, _afrag_ok
+    global _vq_table, _vq_table2, _afrag_ok
     if not vq_enabled():
         return
     from vllm.model_executor.layers.quantization.utils import (
@@ -625,9 +631,16 @@ def _install_vq(ks) -> None:
                                              tiers=("vqmc8",)))
     if (_VQ_PREFILL_MB == 32 and _VQ_SMEM
             and moe_w2_mma.dot_mode() == "e4m3"):
-        # SA64 fold: valid when both A groups cover whole 64-k blocks
-        sfns = moe_w2_vq.make_launchers_smem(
-            vks, P, sa64=(_G1 % 64 == 0 and _G2 % 64 == 0))
+        if _VQ_BS and moe_w2_vq.bs_supported():
+            if not _A32_UE8M0:
+                raise RuntimeError("VLLM_MOE_W2_VQ_BS=1 needs power-of-two "
+                                   "activation scales: VLLM_MOE_W2_A32_UE8M0=1")
+            _vq_table2 = moe_w2_vq.table2_e4m3(_vq_table)
+            sfns = moe_w2_vq.make_launchers_bs(vks, P)
+        else:
+            # SA64 fold: valid when both A groups cover whole 64-k blocks
+            sfns = moe_w2_vq.make_launchers_smem(
+                vks, P, sa64=(_G1 % 64 == 0 and _G2 % 64 == 0))
         vfns.update(sfns)
         f0 = next(iter(sfns.values()), None)
         if f0 is not None:
@@ -637,7 +650,8 @@ def _install_vq(ks) -> None:
         key = {"vq": "w2", "vqs": "w2vqs"}.get(tier, "w2mc4")
         _fns[(key, K)] = (
             lambda desc, n_rows, pairs, stream, f=fn:
-            f(desc, _vq_table, n_rows, pairs, stream))
+            f(desc, _vq_table2 if getattr(f, "bs", False) else _vq_table,
+              n_rows, pairs, stream))
     for key in [k for k in _fns if k[0] == "w2mc4afrag"]:
         del _fns[key]
     _afrag_ok = False
@@ -3108,9 +3122,18 @@ def _decode_sort_kernel(ids_ptr, w_ptr, ids_out_ptr, w_out_ptr, emap_ptr,
 
 
 @triton.jit
+def _ceil_pow2(x):
+    # positive normal f32 -> the next power of two >= x (exact, bit-level:
+    # the ue8m0 scale rounding of per_token_group_fp8_quant(use_ue8m0))
+    b = x.to(tl.uint32, bitcast=True)
+    e = ((b >> 23) & 0xFF) + ((b & 0x7FFFFF) != 0).to(tl.uint32)
+    return (e << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _quant_gather_kernel(sorted_ids_ptr, x_ptr, a1_ptr, as1_ptr, n_routes,
                          top_k, K, x_stride, eps, fp8_max,
-                         GROUPS: tl.constexpr):
+                         GROUPS: tl.constexpr, UE8M0: tl.constexpr = False):
     # _quant_a32(x) (group 32, per_token_group_fp8_quant's rounding) +
     # _gather_a_kernel in one launch: each slot quantizes its token's row
     # straight into a1/as1; filler slots get the zero pad row (q 0, scale 0)
@@ -3126,6 +3149,8 @@ def _quant_gather_kernel(sorted_ids_ptr, x_ptr, a1_ptr, as1_ptr, n_routes,
         v2 = tl.reshape(v, (GROUPS, 32))
         amax = tl.maximum(tl.max(tl.abs(v2), axis=1), eps)
         ys = tl.math.div_rn(amax, tl.full(amax.shape, fp8_max, tl.float32))
+        if UE8M0:
+            ys = _ceil_pow2(ys)
         q = tl.math.div_rn(v2, tl.broadcast_to(ys[:, None], (GROUPS, 32)))
         q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max)
         q = tl.reshape(q, (GROUPS * 32,))
@@ -3277,7 +3302,7 @@ def _silu_and_mul_clamp_fp32_kernel(
 @triton.jit
 def _silu_clamp_quant_kernel(input_ptr, q_ptr, s_ptr, hidden, input_stride,
                              q_stride, s_stride, limit, eps, fp8_max,
-                             GROUPS: tl.constexpr):
+                             GROUPS: tl.constexpr, UE8M0: tl.constexpr = False):
     # _silu_and_mul_clamp_fp32 (bf16 product) + the group-32 e4m3 quant of
     # per_token_group_fp8_quant in one launch: same ops, same rounding
     # (IEEE div for the scale and the quotient), no act round trip
@@ -3295,6 +3320,8 @@ def _silu_clamp_quant_kernel(input_ptr, q_ptr, s_ptr, hidden, input_stride,
     v2 = tl.reshape(v, (GROUPS, 32))
     amax = tl.maximum(tl.max(tl.abs(v2), axis=1), eps)
     ys = tl.math.div_rn(amax, tl.full(amax.shape, fp8_max, tl.float32))
+    if UE8M0:
+        ys = _ceil_pow2(ys)
     q = tl.math.div_rn(v2, tl.broadcast_to(ys[:, None], (GROUPS, 32)))
     q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max)
     q = tl.reshape(q, (GROUPS * 32,))
@@ -3312,7 +3339,7 @@ def _silu_clamp_quant(input_, out_q, out_s, limit) -> None:
     _silu_clamp_quant_kernel[(rows, triton.cdiv(hidden, 256))](
         input_, out_q, out_s, hidden, input_.stride(0), out_q.stride(0),
         out_s.stride(0), limit, 1e-10, get_fp8_min_max()[1], GROUPS=8,
-        num_warps=4)
+        UE8M0=_A32_UE8M0, num_warps=4)
 
 
 def _silu_and_mul_clamp_fp32(
@@ -4915,6 +4942,12 @@ def _moe_w2_forward(
     topk_ids: torch.Tensor,
     layer_key: int,
 ) -> torch.Tensor:
+    return _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key)
+
+
+def _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key, on_slice=None):
+    """on_slice(y, a, b): called after rows [a, b) of the routed output are
+    final (each prefill slice, or the whole batch once)."""
     from vllm.model_executor.layers.quantization.utils import prefill_timers
     if _ROUTE_TRACE:
         _route_trace(x, topk_weights, topk_ids, layer_key)
@@ -4944,8 +4977,12 @@ def _moe_w2_forward(
                 finally:
                     _SLICE_SKIP_ENSURE = False
                     _SLICE_ENSURE_IDS[0] = None
+                if on_slice is not None:
+                    on_slice(y, a, b)
         else:
             y = _moe_w2_forward_timed(x, topk_weights, topk_ids, layer_key)
+            if on_slice is not None:
+                on_slice(y, 0, T)
     from vllm.model_executor.layers.quantization.utils import (
         moe_w2_vprefetch)
     moe_w2_vprefetch.after_moe(layer_key)
@@ -5191,7 +5228,7 @@ def _moe_w2_forward_timed(
     xq = ws["xq"]
     pad_row = xq.shape[0] - 1
     qgather = (fused_prep and _QUANT_GATHER and _triton_e4m3() and _G1 == 32 and _A32_DIRECT
-               and not _A32_UE8M0 and _EVAL_A_PASSES <= 1
+               and _EVAL_A_PASSES <= 1
                and st["K13"] % 32 == 0 and x.stride(1) == 1)
     if not qgather:
         _quant_a32(x, xq[:T], ws["xs"][:T], _G1)
@@ -5207,7 +5244,7 @@ def _moe_w2_forward_timed(
         _quant_gather_kernel[(slots,)](
             sorted_ids, x, ws["a1"], ws["as1"], T * top_k, top_k, st["K13"],
             x.stride(0), 1e-10, get_fp8_min_max()[1], GROUPS=32,
-            num_warps=4)
+            UE8M0=_A32_UE8M0, num_warps=4)
     elif fused_prep and st["K13"] % 4 == 0:
         _gather_a_kernel[(slots,)](
             sorted_ids, xq.view(torch.int32), ws["xs"],
@@ -5667,7 +5704,7 @@ def _moe_w2_forward_timed(
         ws["c13"][:slots].copy_(acc)
     act = ws["act"][:slots]
     if (_SILU_QUANT and _triton_e4m3() and st.get("swiglu_limit") is not None
-            and _SWIGLU_CLAMP_FP32 and _G2 == 32 and not _A32_UE8M0
+            and _SWIGLU_CLAMP_FP32 and _G2 == 32
             and st["K2"] % 32 == 0 and not _apass):
         # one launch: clamped SiLU*up (bf16) + group-32 e4m3 quant
         _silu_clamp_quant(ws["c13"][:slots], ws["a2"][:slots],
@@ -5899,6 +5936,74 @@ direct_register_custom_op(
 
 def moe_w2_forward(x, topk_weights, topk_ids, layer_key):
     return torch.ops.vllm.moe_w2_forward(x, topk_weights, topk_ids, layer_key)
+
+
+# VLLM_MOE_W2_AR_OVERLAP=1: the MoE runner hands the whole layer (shared
+# expert, routing, routed experts, scale, TP/EP all-reduce) to moe_w2_full in
+# one opaque op (fused_moe/runner/moe_runner.py), so the reduce is ours: in a
+# sliced prefill chunk each slice's rows (routed * scale + shared) are
+# all-reduced on a comm stream while the next slice computes. Decode: the
+# shared expert runs on the runner's aux stream next to the routed experts,
+# then one all-reduce (as the stock runner does).
+_AR_OVERLAP = os.getenv("VLLM_MOE_W2_AR_OVERLAP", "0") == "1"
+_ar_stream: list = [None]
+
+
+def ar_overlap_enabled() -> bool:
+    return _AR_OVERLAP
+
+
+def moe_w2_full(x, topk_weights, topk_ids, layer_key, shared_fn, rsf,
+                aux_stream, aux_max_t):
+    from vllm.distributed import tensor_model_parallel_all_reduce as ar
+    T = x.shape[0]
+    sliced = (_PREFILL_SLICE > 0 and T > _PREFILL_SLICE
+              and not torch.cuda.is_current_stream_capturing())
+    cur = torch.cuda.current_stream()
+    if not sliced:
+        sh = None
+        use_aux = (shared_fn is not None and aux_stream is not None
+                   and T <= aux_max_t)
+        if use_aux:
+            aux_stream.wait_stream(cur)
+            with torch.cuda.stream(aux_stream):
+                sh = shared_fn(x)
+        elif shared_fn is not None:
+            sh = shared_fn(x)
+        y = _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key)
+        if use_aux:
+            cur.wait_stream(aux_stream)
+        if rsf != 1.0:
+            y.mul_(rsf)
+        if sh is not None:
+            y.add_(sh)
+        return ar(y)
+    sh = shared_fn(x) if shared_fn is not None else None
+    if _ar_stream[0] is None:
+        _ar_stream[0] = torch.cuda.Stream()
+    s = _ar_stream[0]
+    pend = []
+
+    def on_slice(y, a, b):
+        ys = y[a:b]
+        if rsf != 1.0:
+            ys.mul_(rsf)
+        if sh is not None:
+            ys.add_(sh[a:b])
+        s.wait_stream(cur)
+        with torch.cuda.stream(s):
+            r = ar(ys)
+        pend.append((a, b, r))
+
+    y = _moe_w2_forward_impl(x, topk_weights, topk_ids, layer_key, on_slice)
+    cur.wait_stream(s)
+    y.record_stream(s)
+    if sh is not None:
+        sh.record_stream(s)
+    for a, b, r in pend:
+        r.record_stream(cur)
+        y[a:b].copy_(r)
+    return y
 
 
 @functools.cache

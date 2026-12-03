@@ -47,6 +47,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
+from vllm.models.deepseek_v4.common.ops.fp8_compat import SW_FP8, e4m3_u8_to_f32
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
@@ -640,11 +641,24 @@ def _engram_lookup_kernel(
             mag = tl.where(e == 0, 0.5 * m, tl.exp2((e - 1).to(tl.float32)) * (1.0 + 0.5 * m))
             values = tl.where(code >= 8, -mag, mag)
         else:
-            values = tl.load(
-                weight + local[:, None] * DIM + cols[None, :],
-                mask=owned[:, None],
-                other=0.0,
-            )
+            if SW_FP8:
+                # SM80/86: Triton has no fp8e4nv; the weight arrives as a
+                # uint8 view and OCP e4m3 bytes are decoded with integer
+                # math (house pattern from fp8_compat, bit-exact).
+                # 0x7F/0xFF (e4m3 NaN) decode to finite values here; engram
+                # rows are trained weights and never contain NaN.
+                b = tl.load(
+                    weight + local[:, None] * DIM + cols[None, :],
+                    mask=owned[:, None],
+                    other=0,
+                )
+                values = e4m3_u8_to_f32(b)
+            else:
+                values = tl.load(
+                    weight + local[:, None] * DIM + cols[None, :],
+                    mask=owned[:, None],
+                    other=0.0,
+                )
         scale = tl.load(
             scales + local[:, None] * (DIM // QUANT_BLOCK) + scale_cols[None, :],
             mask=owned[:, None],
@@ -736,6 +750,10 @@ class ParallelEngramEmbedding(nn.Module):
         if not rows:
             return
         weight, scales = self._storage()
+        if SW_FP8.value and weight.dtype != torch.uint8:
+            # Software-e4m3 hosts (SM80/86) read the table through a uint8
+            # view; the view preserves the pinned UVA allocation behind it.
+            weight = weight.view(torch.uint8)
         # The table dwarfs TLB reach, so a persistent grid near the SM count
         # beats one program per row; halve it to leave SMs for the main stream.
         tiles = triton.cdiv(rows, 16)

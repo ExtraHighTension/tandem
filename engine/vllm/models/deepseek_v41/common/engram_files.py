@@ -221,6 +221,7 @@ def publish(emb, hash_ids: torch.Tensor) -> None:
 def ready(emb, rows: torch.Tensor) -> None:
     """Wait for the fetcher, decode the landing rows into rows [T, heads, dim]."""
     from vllm.models.deepseek_v41.common.engram import _engram_lookup_kernel
+    from vllm.models.deepseek_v4.common.ops.fp8_compat import SW_FP8
     L = _State.layers[id(emb)]
     _wait_kernel[(1,)](L.seq, L.hdr.data_ptr(), _State.err, SPIN=_SPIN)
     T = rows.shape[0]
@@ -229,7 +230,9 @@ def ready(emb, rows: torch.Tensor) -> None:
         return
     grid = min(triton.cdiv(n, 16), emb._num_sms)
     ids = _State.ids
-    w = L.lv_d if emb.packed else L.lv_d.view(torch.float8_e4m3fn)
+    # SM80/86: Triton has no fp8 loads below SM89; keep the landing buffer
+    # uint8 and let the kernel's SW_FP8 branch decode e4m3 in software.
+    w = L.lv_d if (emb.packed or SW_FP8.value) else L.lv_d.view(torch.float8_e4m3fn)
     _engram_lookup_kernel[(grid,)](
         w, L.ls_d, ids, rows, 0, ids.numel(), n, ids.stride(0), ids.stride(1),
         HEAD_START=0, LOCAL_HEADS=emb.part_n_hash_cols,

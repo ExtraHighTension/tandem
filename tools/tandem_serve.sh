@@ -101,6 +101,9 @@ if ! grep -q '"tandem"' "$MODEL/config.json"; then
     || { echo "checkpoint MODEL: FULL_FP4 must be the same checkpoint" >&2; exit 2; }
   CKPT_ONLY=1
   export VLLM_MOE_W2=1 VLLM_MOE_W2_BASE_NULL=1
+  # mma.sync kernels, as a package boot sets them: the SM120 default (hand-written moe_w4_mm) ran full FP4
+  # prefill at half speed (issue #1)
+  export VLLM_MOE_W2_BACKEND=${VLLM_MOE_W2_BACKEND:-triton}
   export VLLM_MOE_W2_POOL_HEAT_DIR=${VLLM_MOE_W2_POOL_HEAT_DIR:-$HOME/.cache/tandem/$(basename "$(realpath "$MODEL")")}
   if [ -n "${RANK:-}" ]; then
     [ -f "$RANK" ] || { echo "RANK=$RANK: no such file" >&2; exit 2; }
@@ -304,7 +307,7 @@ TOOL_ARGS=()
 exec "${ISO[@]}" vllm serve "$MODEL" --served-model-name "${SERVED_NAME:-deepseek-v4-flash}" --trust-remote-code \
   --tokenizer-mode deepseek_v41 --limit-mm-per-prompt "{\"image\":${IMAGES:-0}}" --engram-config "$EG" \
   --kv-cache-dtype fp8 --max-model-len "${MAX_LEN:-32768}" \
-  --kv-cache-memory-bytes $(( ${KV_GB:-4} * 1073741824 )) --gpu-memory-utilization "${GPU_UTIL:-0.97}" \
+  --kv-cache-memory-bytes "$(awk -v g="${KV_GB:-4}" 'BEGIN { printf "%d", g * 1073741824 }')" --gpu-memory-utilization "${GPU_UTIL:-0.97}" \
   --max-num-batched-tokens "$CHUNK" --max-num-seqs "$NUM_SEQS" --no-scheduler-reserve-full-isl \
   --default-chat-template-kwargs "$CT" "${TOOL_ARGS[@]}" "${PAR[@]}" \
   --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","custom_ops":["all"],"cudagraph_capture_sizes":'"$CAP"'}' \

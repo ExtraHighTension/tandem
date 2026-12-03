@@ -1,4 +1,4 @@
-# Tandem-vLLM 0.3.3
+# Tandem-vLLM 0.3.4
 
 Run DeepSeek-V4.1-Flash on one or two workstation GPUs. The routed experts live in host RAM as
 2-bit VQ codes, a GPU cache holds the most-used ones, and missed experts are computed by the CPU in parallel
@@ -21,7 +21,10 @@ Three modes, from the same package download (full FP4 also needs the original ch
 Every table names the mode it ran. On 64 GB+ cards the VQ2 rows set `FP4_TOP=0`, because those cards default to
 VQ2+FP4. VQ2+FP4 at K=32 runs about 14% slower than VQ2 at one stream (KL 0.121 instead of 0.152).
 
-New in 0.3.3 (fixes): `ENGRAM=files` works with the original checkpoint (about 160 GiB less RAM for
+New in 0.3.4 (fixes): checkpoint-only full FP4 prefills as fast as with the package (two RTX PRO 6000, 92k
+tokens: 36.1 → 22.9 s to the first token), and `KV_GB` accepts fractions such as `KV_GB=2.5`.
+
+0.3.3 (fixes): `ENGRAM=files` works with the original checkpoint (about 160 GiB less RAM for
 checkpoint-only full FP4), and `SPEC_N=0` turns the drafter off instead of failing.
 
 0.3.2: faster prefill. A 92k-token prompt waits 14.3 s for its first token on one RTX PRO 6000 with VQ2
@@ -259,7 +262,7 @@ Measured peak system memory use while serving (pinned buffers included):
 - The FP4 hot set pins the package's FP4 expert store too (18–46 GiB more for K=32–64).
 - Checkpoint-only full FP4 keeps the checkpoint's FP8 Engram (189 GiB pinned against 97 GiB for the package's 4-bit
   Engram). With `ENGRAM=files` it reads the rows from the checkpoint instead: same decode speed and KL, prompts a
-  little slower (two GPUs, 92k tokens: 35.9 → 40.2 s to the first token).
+  little slower (measured in 0.3.3, two GPUs, 92k tokens: 35.9 → 40.2 s to the first token).
 - Full FP4 needs a 384 GB+ box: package + checkpoint with `ENGRAM=files` (281 GiB on two GPUs).
 - Less RAM for VQ2: `RAM_GB=N` pins only the N GiB of most-routed experts and reads the rest from the package files
   (with read-ahead of the next layer's predicted experts); `ENGRAM=files` reads Engram rows from the files instead of
@@ -322,6 +325,7 @@ RTX PRO 6000 96 GB + EPYC 9534, one prompt, nothing else running:
 | VQ2+FP4, K=32, 1 GPU (default) | 2.3 s | 7.3 s | 22.1 s |
 | VQ2, 2 GPUs | 0.5 s | 3.1 s | 9.7 s |
 | full FP4, 2 GPUs (`SPLIT=tp`) | 1.8 s | 7.7 s | 23.4 s |
+| full FP4, checkpoint only, 2 GPUs (`SPLIT=tp`) | 1.5 s | 7.6 s | 22.9 s |
 | full FP4, 1 GPU | 4.4 s | 13.1 s | 39.8 s |
 
 Full FP4 prefills about 2× slower than VQ2: every expert a prompt chunk uses is loaded on the GPU in FP4, twice VQ2's
@@ -336,7 +340,7 @@ format refuses to boot with a message to upgrade. Engine and package versions ar
 
 ## Models
 
-| model | status in 0.3.3 |
+| model | status in 0.3.4 |
 |---|---|
 | DeepSeek-V4.1-Flash-1017, Tandem VQ2 package | supported (this release) |
 | DeepSeek-V4.1-Flash-1017, original FP4 checkpoint | supported, full FP4 (checkpoint only, or with the package) |
@@ -365,6 +369,18 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
   SM120's block-scaled MMA (`mma_traits_sm120.hpp`), used by our own VQ prefill kernel (0.3.2).
 - **Tandem adds (0.3.0):** full FP4 with a CPU FP4 kernel, checkpoint-only serving, CPU L2 prefetch driven by the
   router lookahead (predictor on a CUDA-graph side branch).
+
+## Changes in 0.3.4
+
+- Checkpoint-only full FP4 (`MODEL=<original checkpoint>`) now uses the same expert kernels as a package boot; it
+  used a slower SM120 kernel. Two RTX PRO 6000 (500 W), 92k-token prompt: 36.1 → 22.9 s to the first token, 31k
+  12.1 → 7.6 s; decode 104.9 → 107.9 tok/s at one stream; KL 0.0087 → 0.0090 (run-to-run level).
+- `KV_GB` accepts fractions (`KV_GB=2.5` was a shell error).
+- Issue #1 follow-ups: two concurrent 16k prompts both return tokens (no repro on SM120 or on an RTX A6000; the
+  second request waits for the first prefill, so its time to the first token doubles: about 150 s on one A6000).
+  Long prompts on SM86 show no one-time compile stall: one RTX A6000 prefills 240k tokens in about 22 min at full
+  GPU load, the same on a repeat (64k 223 tok/s, 480k 135 tok/s; an empty Triton cache adds about 2.5 min once).
+  The attention indexer on pre-SM90 cards still uses a slower PyTorch path.
 
 ## Changes in 0.3.3
 
@@ -472,7 +488,7 @@ PRO 6000 box about 103 tok/s single stream at KL 0.013. Tandem's full FP4 runs 1
 - The installer links `tandem-serve` into `~/.local/bin`.
 - One-user lines for 32 GB cards in the quick start.
 
-## Not in 0.3.3
+## Not in 0.3.4
 - AMD GPUs, V100 (SM70), and more than two GPUs as a tested setup.
 - Models other than DeepSeek-V4.1-Flash (see [Models](#models)).
 - Full FP4 with a helper GPU, and a partly pinned full FP4 for 256 GB boxes (planned).
